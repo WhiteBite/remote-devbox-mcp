@@ -196,7 +196,8 @@
       },
       {
         "name": "env_set",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["control_plane_write"]
       },
       {
         "name": "exposure",
@@ -232,11 +233,13 @@
       },
       {
         "name": "profile_put",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["control_plane_write"]
       },
       {
         "name": "profile_delete",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["control_plane_write"]
       },
       {
         "name": "folder_check",
@@ -256,7 +259,8 @@
       },
       {
         "name": "cockpit_open",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["host_execution", "secret_access"]
       },
       {
         "name": "action_status",
@@ -264,39 +268,48 @@
       },
       {
         "name": "stack_start",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["host_execution"]
       },
       {
         "name": "stack_down",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["host_execution"]
       },
       {
         "name": "stack_full_down",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["host_execution"]
       },
       {
         "name": "profile_use",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["control_plane_mutation"]
       },
       {
         "name": "stop_host",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["host_execution"]
       },
       {
         "name": "ingress_control",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["host_execution"]
       },
       {
         "name": "watchdog_control",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["host_execution"]
       },
       {
         "name": "issue_tokens",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["secret_access"]
       },
       {
         "name": "run_doctor",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["host_execution"]
       },
       {
         "name": "jobs_live",
@@ -304,7 +317,8 @@
       },
       {
         "name": "job_cancel",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["host_execution"]
       },
       {
         "name": "permissions_pending",
@@ -312,7 +326,8 @@
       },
       {
         "name": "permission_reply",
-        "readonly": false
+        "readonly": false,
+        "riskCategories": ["control_plane_mutation"]
       },
       {
         "name": "handoff_block",
