@@ -197,7 +197,9 @@
       {
         "name": "env_set",
         "readonly": false,
-        "riskCategories": ["control_plane_write"]
+        "riskCategories": [
+          "control_plane_write"
+        ]
       },
       {
         "name": "exposure",
@@ -234,12 +236,16 @@
       {
         "name": "profile_put",
         "readonly": false,
-        "riskCategories": ["control_plane_write"]
+        "riskCategories": [
+          "control_plane_write"
+        ]
       },
       {
         "name": "profile_delete",
         "readonly": false,
-        "riskCategories": ["control_plane_write"]
+        "riskCategories": [
+          "control_plane_write"
+        ]
       },
       {
         "name": "folder_check",
@@ -260,7 +266,10 @@
       {
         "name": "cockpit_open",
         "readonly": false,
-        "riskCategories": ["host_execution", "secret_access"]
+        "riskCategories": [
+          "host_execution",
+          "secret_access"
+        ]
       },
       {
         "name": "action_status",
@@ -269,47 +278,76 @@
       {
         "name": "stack_start",
         "readonly": false,
-        "riskCategories": ["host_execution"]
+        "riskCategories": [
+          "host_execution"
+        ]
       },
       {
         "name": "stack_down",
         "readonly": false,
-        "riskCategories": ["host_execution"]
+        "riskCategories": [
+          "host_execution"
+        ]
       },
       {
         "name": "stack_full_down",
         "readonly": false,
-        "riskCategories": ["host_execution"]
+        "riskCategories": [
+          "host_execution"
+        ]
       },
       {
         "name": "profile_use",
         "readonly": false,
-        "riskCategories": ["control_plane_mutation"]
+        "riskCategories": [
+          "control_plane_mutation"
+        ]
+      },
+      {
+        "name": "host_access_status",
+        "readonly": true
+      },
+      {
+        "name": "host_access_kill",
+        "readonly": false,
+        "riskCategories": [
+          "host_execution"
+        ]
       },
       {
         "name": "stop_host",
         "readonly": false,
-        "riskCategories": ["host_execution"]
+        "riskCategories": [
+          "host_execution"
+        ]
       },
       {
         "name": "ingress_control",
         "readonly": false,
-        "riskCategories": ["host_execution"]
+        "riskCategories": [
+          "host_execution"
+        ]
       },
       {
         "name": "watchdog_control",
         "readonly": false,
-        "riskCategories": ["host_execution"]
+        "riskCategories": [
+          "host_execution"
+        ]
       },
       {
         "name": "issue_tokens",
         "readonly": false,
-        "riskCategories": ["secret_access"]
+        "riskCategories": [
+          "secret_access"
+        ]
       },
       {
         "name": "run_doctor",
         "readonly": false,
-        "riskCategories": ["host_execution"]
+        "riskCategories": [
+          "host_execution"
+        ]
       },
       {
         "name": "jobs_live",
@@ -318,7 +356,9 @@
       {
         "name": "job_cancel",
         "readonly": false,
-        "riskCategories": ["host_execution"]
+        "riskCategories": [
+          "host_execution"
+        ]
       },
       {
         "name": "permissions_pending",
@@ -327,7 +367,9 @@
       {
         "name": "permission_reply",
         "readonly": false,
-        "riskCategories": ["control_plane_mutation"]
+        "riskCategories": [
+          "control_plane_mutation"
+        ]
       },
       {
         "name": "handoff_block",

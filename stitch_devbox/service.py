@@ -872,6 +872,49 @@ def profile_use(name: str) -> dict[str, Any]:
     return _queue_submit("apply_use", name)
 
 
+def host_access_status() -> dict[str, Any]:
+    """Host-access surface: tier, порт, жив ли процесс host-mcp."""
+    rdm = _rdm()
+    env_map = rdm.envfile.EnvFile.load(rdm.cli.ENV_FILE).as_map()
+    profile = rdm.cli._load_active_profile(env_map)
+    tier = (profile.host_access if profile else "off") or "off"
+    port = (profile.host_mcp_port if profile else None) or rdm.ports.DEFAULT_HOSTMCP_PORT
+    alive = False
+    pid = None
+    if tier != "off":
+        pid = rdm.hostos.find_pid_by_port(port)
+        alive = bool(pid) or rdm.netprobe.can_connect(port + 1, timeout=0.5)
+    return {
+        "tier": tier,
+        "port": port if tier != "off" else None,
+        "alive": alive,
+        "pid": pid,
+        "endpoint": f"/p/{port}/mcp" if tier != "off" else None,
+        "warning": "операции на реальном ПК оператора, без контейнерной изоляции" if tier != "off" else "",
+    }
+
+
+def host_access_kill() -> dict[str, Any]:
+    """Kill-switch: остановить host-mcp процесс (и его auth-proxy) по маркеру cmdline.
+
+    Не трогает остальные host-сервисы и стек; повторный запуск — через
+    devbox.py use / watchdog, если host_access включён в профиле.
+    """
+    rdm = _rdm()
+    env_map = rdm.envfile.EnvFile.load(rdm.cli.ENV_FILE).as_map()
+    profile = rdm.cli._load_active_profile(env_map)
+    port = (profile.host_mcp_port if profile else None) or rdm.ports.DEFAULT_HOSTMCP_PORT
+    killed: list[int] = []
+    for busy in (port, port + 1):
+        pid = rdm.hostos.find_pid_by_port(busy)
+        if pid is None:
+            continue
+        if rdm.hostos.cmdline_matches(pid, "host-mcp.py") or rdm.hostos.cmdline_matches(pid, " hostmcp") or rdm.hostos.cmdline_matches(pid, "proxy"):
+            rdm.hostos.kill_tree(pid)
+            killed.append(pid)
+    return {"killed": killed, "port": port, "note": "watchdog может перезапустить, если host_access включён; для полного отключения поставь host_access=off в профиле"}
+
+
 def stop_host() -> dict[str, Any]:
     return _queue_submit("_stop_host")
 
