@@ -20,7 +20,10 @@
 
 Конфиг — один механизм: по умолчанию `~/.remote-devbox-mcp.conf`, другой файл
 задаётся `MCP_CONF=<путь>`, шорткат `./mcp --conf NAME` читает
-`~/.devbox/NAME.conf`. Реестр эндпоинтов (порты, команды раннера):
+`~/.devbox/NAME.conf`. Приоритет: `MCP_URL`/`MCP_TOKEN`/`MCP_TIMEOUT` из
+окружения перекрывают значения конфига — `MCP_URL=<alt> ./mcp check` бьёт
+ровно в заданный URL (для проверки второго ingress без правки файла).
+Реестр эндпоинтов (порты, команды раннера):
 `curl <INGRESS>/p/9000/manifest.json -H "Authorization: Bearer <INGRESS_TOKEN>"`.
 
 Факты о моей песочнице (замерено, не по памяти) — `SANDBOX_FACTS.md`:

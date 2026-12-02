@@ -1081,6 +1081,20 @@ def connection_check() -> dict[str, Any]:
     return result
 
 
+_DIRECT_OPENER = None
+
+
+def _direct_opener():
+    """Opener without the system proxy: probes measure the public tunnel
+    path, and a broken machine-local proxy must not stall the RPC loop."""
+    global _DIRECT_OPENER
+    if _DIRECT_OPENER is None:
+        import urllib.request
+
+        _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return _DIRECT_OPENER
+
+
 def _probe_status(url: str, token: str) -> int:
     """HTTP-статус GET через туннель: 200/401/403/404, 0 — сеть/таймаут."""
     import urllib.error
@@ -1095,7 +1109,7 @@ def _probe_status(url: str, token: str) -> int:
         method="GET",
     )
     try:
-        with urllib.request.urlopen(request, timeout=6) as response:
+        with _direct_opener().open(request, timeout=3) as response:
             response.read(1)
             return int(response.status)
     except urllib.error.HTTPError as exc:
@@ -1143,7 +1157,7 @@ def _probe_bridge(url: str, token: str) -> dict[str, Any]:
         request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         # бюджет намеренно мал: два POST + запас должны уложиться в 30s кап хоста,
         # иначе на таймауте хост убивает весь плагин-процесс
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with _direct_opener().open(request, timeout=4) as response:
             new_session = response.headers.get("Mcp-Session-Id")
             content_type = response.headers.get("Content-Type", "")
             body = response.read().decode("utf-8", "replace")

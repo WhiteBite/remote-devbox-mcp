@@ -17,6 +17,7 @@ _RELAY_SUBDOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _URL_RE = re.compile(r"^https?://\S+$")
 
 _INGRESS_MODES = ("", "auto", "cloudflare", "relay", "manual")
+_RUNTIMES = ("", "auto", "docker", "podman", "wsl", "host")
 _EGRESS_CONTAINERS = ("rdm-egress", "rdm-vpn")
 _JOB_TIMEOUT_MIN = 60
 _JOB_TIMEOUT_MAX = 3600
@@ -82,6 +83,8 @@ _KEYS: tuple[EnvKey, ...] = (
     EnvKey("PUBLIC_URL", "ingress", restart="ingress", validate=_optional_url),
     EnvKey("EGRESS_CONTAINER", "egress", restart="ingress", validate=_enum(_EGRESS_CONTAINERS)),
     EnvKey("VLESS_SUB_URL", "egress", secret=True, restart="ingress", validate=_optional_url),
+    EnvKey("RUNTIME", "runtime", restart="stack", validate=_enum(_RUNTIMES)),
+    EnvKey("WSL_DISTRO", "runtime", restart="stack"),
     EnvKey("JOB_TIMEOUT_SECONDS", "runtime", restart="stack", validate=_job_timeout),
     EnvKey("OPENCODE_MCP_PERMISSIONS", "managed", readonly=True),
     EnvKey("TUNNEL_TAIL", "managed", readonly=True),

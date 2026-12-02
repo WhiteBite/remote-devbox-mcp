@@ -1,0 +1,720 @@
+"""Runtime-бэкенды devbox: docker | wsl | host.
+
+`RUNTIME` в .env выбирает, чем поднимается toolbox (opencode-mcp-bridge) и
+туннели: `docker` — compose-стек (исторический путь, полная изоляция),
+`wsl` — мост внутри WSL2-дистрибутива (Docker Desktop не нужен),
+`host` — мост процессом на хосте (degraded: без sandbox и deny-mounts).
+`auto` — лесенка docker → wsl → host по `detect()`; пусто — `docker`
+(back-compat: старые .env не меняют поведения).
+
+cli/watchdog/doctor/netprobe ничего не знают про compose: вся разница за
+интерфейсом бэкенда (toolbox_up/state/stop, tunnel_up/logs, emit_artifacts).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import queue
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+from rdm import docker, hostos, procman
+
+BRIDGE_REPO = "https://github.com/nmt3325/notioncode.git"
+BRIDGE_COMMIT = "4a6e45c58ecd2aad47f867aea35e0e8aaf9bac15"
+BRIDGE_PORT = 8787
+TOOLBOX_MARKER = "start:http"
+_TUNNEL_MARKER = "cloudflared"
+_RELAY_MARKER = "localtunnel"
+TUNNEL_SERVICES = ("relay", "cloudflared-ingress", "cloudflared-preview")
+_SERVICE_PROFILE = {
+    "relay": "relay",
+    "cloudflared-ingress": "cloudflare",
+    "cloudflared-preview": "preview",
+}
+_WSL_INTERNAL = frozenset({"docker-desktop", "docker-desktop-data"})
+_DETECT_TTL_SECONDS = 60.0
+_detect_cache: tuple[float, dict[str, object]] | None = None
+
+
+def host_root() -> pathlib.Path:
+    """Каталог host-runtime состояния: аналог named volumes вне контейнера."""
+    return pathlib.Path.home() / ".devbox"
+
+
+def _run_quiet(argv: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return subprocess.CompletedProcess(argv, 127, "", "spawn failed")
+
+
+def docker_available() -> bool:
+    result = docker.run("info", "--format", "{{.ServerVersion}}", timeout=15)
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def podman_available() -> bool:
+    if _host_bin("podman") is None:
+        return False
+    result = _run_quiet(["podman", "info", "--format", "{{.Host.OS}}"], timeout=15)
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def wsl_distros() -> list[str]:
+    """Пользовательские WSL-дистрибутивы; docker-desktop — кишки Docker Desktop."""
+    if sys.platform != "win32" or shutil.which("wsl") is None:
+        return []
+    result = _run_quiet(["wsl", "-l", "-q"])
+    if result.returncode != 0:
+        return []
+    # wsl.exe -l -q печатает UTF-16LE: NUL-байты вырезаем
+    text = result.stdout.replace("\x00", "")
+    names = [line.strip() for line in text.splitlines() if line.strip()]
+    return [name for name in names if name.lower() not in _WSL_INTERNAL]
+
+
+def _host_bin(name: str) -> str | None:
+    """which() на Windows может отдать extensionless sh-скрипт (npm/npx идут
+    парой `npm` + `npm.cmd`) — CreateProcess требует PE, берём .cmd/.exe."""
+    if sys.platform == "win32":
+        for ext in (".cmd", ".exe", ".bat"):
+            found = shutil.which(name + ext)
+            if found:
+                return found
+    return shutil.which(name)
+
+
+def host_tools() -> dict[str, str | None]:
+    return {
+        name: _host_bin(name)
+        for name in ("node", "npm", "bun", "git", "cloudflared", "lt", "gitleaks")
+    }
+
+
+def detect(force: bool = False) -> dict[str, object]:
+    """Снимок возможностей машины; кэш на TTL — doctor/watchdog дёргают часто."""
+    global _detect_cache
+    now = time.monotonic()
+    if not force and _detect_cache is not None and now - _detect_cache[0] < _DETECT_TTL_SECONDS:
+        return _detect_cache[1]
+    snapshot = {
+        "docker": docker_available(),
+        "wsl": wsl_distros(),
+        "tools": host_tools(),
+    }
+    # podman-проба только когда docker недоступен: на машине с docker лесенка
+    # всё равно резолвится в docker, а podman info при выключенной машине медленный
+    snapshot["podman"] = False if snapshot["docker"] else podman_available()
+    _detect_cache = (now, snapshot)
+    return snapshot
+
+
+def resolve(env_map: dict[str, str]) -> str:
+    """docker | podman | wsl | host. Пустой RUNTIME — docker (back-compat), auto — лесенка."""
+    requested = (env_map.get("RUNTIME") or "").strip().lower()
+    if requested in ("docker", "podman", "wsl", "host"):
+        return requested
+    if requested != "auto":
+        return "docker"
+    snapshot = detect()
+    if snapshot["docker"]:
+        return "docker"
+    if snapshot["podman"]:
+        return "podman"
+    if snapshot["wsl"]:
+        return "wsl"
+    return "host"
+
+
+def _toolbox_env(env_map: dict[str, str], root: str) -> dict[str, str]:
+    env = {key: os.environ[key] for key in procman._CHILD_ENV_KEYS if os.environ.get(key)}
+    env.update(
+        {
+            "OPENCODE_MCP_ROOT": root,
+            "OPENCODE_MCP_TOKEN": env_map.get("MCP_BEARER_TOKEN", ""),
+            "OPENCODE_MCP_HOST": "127.0.0.1",
+            "OPENCODE_MCP_PORT": str(BRIDGE_PORT),
+            "OPENCODE_MCP_LSP": "true",
+            "OPENCODE_MCP_PERMISSIONS": env_map.get("OPENCODE_MCP_PERMISSIONS", ""),
+            "OPENCODE_MCP_JOB_TIMEOUT_SECONDS": env_map.get("JOB_TIMEOUT_SECONDS", "600"),
+            "OPENCODE_MCP_WAIT_MAX_SECONDS": "50",
+            "OPENCODE_MCP_STATE_DIR": str(host_root() / "state"),
+            "TOOLCHAIN": env_map.get("TOOLCHAIN", ""),
+            "SETUP_SCRIPT_B64": env_map.get("SETUP_SCRIPT_B64", ""),
+            "GIT_NAME": env_map.get("GIT_NAME", ""),
+            "GIT_EMAIL": env_map.get("GIT_EMAIL", ""),
+        }
+    )
+    return env
+
+
+def _read_tail(directory: pathlib.Path, tail: int = 200) -> str:
+    chunks: list[str] = []
+    for name in ("stdout.log", "stderr.log"):
+        try:
+            chunks.extend((directory / name).read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            pass
+    return "\n".join(chunks[-tail:])
+
+
+class DockerBackend:
+    """Текущая оркестрация: compose-стек, нулевое изменение поведения."""
+
+    name = "docker"
+
+    def __init__(self, compose_file: str, exe: str = "docker") -> None:
+        self.compose_file = compose_file
+        self.exe = exe
+
+    def toolbox_up(self, recreate: bool = False) -> int:
+        args = ["up", "-d"]
+        if recreate:
+            args.append("--force-recreate")
+        return docker.compose(*args, "toolbox", compose_file=self.compose_file, exe=self.exe).returncode
+
+    def toolbox_state(self) -> str:
+        ps = docker.compose_ps(self.compose_file, exe=self.exe)
+        if "unhealthy" in ps:
+            return "unhealthy"
+        return "missing" if "toolbox" not in ps else "ok"
+
+    def toolbox_healthy(self) -> bool:
+        return "healthy" in docker.compose_ps(self.compose_file, exe=self.exe)
+
+    def toolbox_stop(self) -> None:
+        docker.compose("stop", "toolbox", compose_file=self.compose_file, exe=self.exe)
+
+    def stack_up(self) -> int:
+        return docker.compose("up", "-d", compose_file=self.compose_file, exe=self.exe).returncode
+
+    def stack_down(self) -> int:
+        return docker.compose(
+            "--profile", "preview", "--profile", "cloudflare", "--profile", "relay",
+            "down", compose_file=self.compose_file, exe=self.exe,
+        ).returncode
+
+    def tunnel_up(self, service: str, recreate: bool = False) -> int:
+        args = ["--profile", _SERVICE_PROFILE[service], "up", "-d"]
+        if recreate:
+            args.append("--force-recreate")
+        return docker.compose(*args, service, compose_file=self.compose_file, exe=self.exe).returncode
+
+    def tunnels_stop(self) -> None:
+        docker.compose(
+            "stop", "cloudflared-ingress", "cloudflared-preview", "relay",
+            compose_file=self.compose_file, exe=self.exe,
+        )
+
+    def logs(self, service: str, tail: int = 200) -> str:
+        try:
+            logs = docker.compose("logs", "--tail", str(tail), service, compose_file=self.compose_file, exe=self.exe).stdout
+        except OSError:
+            logs = ""
+        if service == "relay" and not logs:
+            try:
+                logs = docker.run("logs", "--tail", str(tail), "rdm-relay", exe=self.exe).stdout
+            except OSError:
+                logs = ""
+        return logs
+
+    def emit_artifacts(self, profile, name: str, agents: str) -> bool:
+        if profile.toolchain:
+            result = docker.run(
+                "run", "--rm", "-i", "-v", "rdm-tools:/opt/tools", "alpine", "sh", "-c",
+                f"mkdir -p /opt/tools/refs && cat > /opt/tools/refs/{name}.list",
+                input=profile.toolchain + "\n", exe=self.exe,
+            )
+            if result.returncode != 0:
+                print(f"refs тулчейнов не записаны (rc={result.returncode}): {result.stderr.strip()}", file=sys.stderr)
+                return False
+        result = docker.run(
+            "run", "--rm", "-i", "-v", "rdm-agent:/agent", "alpine", "sh", "-c", "cat > /agent/AGENTS.md",
+            input=agents, exe=self.exe,
+        )
+        if result.returncode != 0:
+            print(f"/agent/AGENTS.md не записан (rc={result.returncode}): {result.stderr.strip()}", file=sys.stderr)
+            return False
+        workspace = profile.project_dir.replace("\\", "/")
+        result = docker.run(
+            "run", "--rm", "-i", "-v", f"{workspace}:/workspace", "alpine", "sh", "-c",
+            "mkdir -p /workspace/.devbox && cat > /workspace/.devbox/AGENTS.md",
+            input=agents, exe=self.exe,
+        )
+        if result.returncode != 0:
+            print(f"/workspace/.devbox/AGENTS.md не записан (rc={result.returncode}): {result.stderr.strip()}", file=sys.stderr)
+        return True
+
+    def gitleaks(self, profile, name: str, log_root: pathlib.Path, config: pathlib.Path) -> None:
+        source = profile.project_dir.replace("\\", "/")
+        argv = [
+            self.exe, "run", "--rm",
+            "-v", f"{source}:/src:ro",
+            "-v", f"{str(config).replace(chr(92), '/')}:/cfg.toml:ro",
+            "-v", f"{str(log_root).replace(chr(92), '/')}:/out",
+            "zricethezav/gitleaks", "detect", "--source", "/src", "--no-git",
+            "--config", "/cfg.toml", "--report-format", "json",
+            "--report-path", f"/out/gitleaks-{name}.json", "--exit-code", "0",
+        ]
+        try:
+            hostos.spawn(
+                argv,
+                stdout_path=log_root / f"gitleaks-{name}.out",
+                stderr_path=log_root / f"gitleaks-{name}.err",
+            )
+        except OSError:
+            pass
+
+    def status(self) -> str:
+        return docker.compose("ps", "--format", "{{.Name}} {{.Status}}", compose_file=self.compose_file, exe=self.exe).stdout
+
+
+class PodmanBackend(DockerBackend):
+    """Podman — compose-совместимый дроп-ин docker-бэкенда.
+
+    Rootless podman держит тот же контракт образа/маунтов; вся разница —
+    бинарь `podman` (`podman compose` через провайдер). Experimental:
+    e2e не прогнан — на дев-машине podman не установлен.
+    """
+
+    name = "podman"
+
+    def __init__(self, compose_file: str) -> None:
+        super().__init__(compose_file, exe="podman")
+
+
+class HostBackend:
+    """Toolbox и туннели — процессы на хосте через procman-примитивы.
+
+    Нет container-mount'а: файловые тулы моста всё ещё заперты в
+    OPENCODE_MCP_ROOT, но bash исполняется от юзера оператора — это осознанная
+    деградация (см. RUNTIME в .env.example).
+    """
+
+    name = "host"
+
+    def __init__(self, env_map: dict[str, str], compose_file: str | None = None) -> None:
+        self.env_map = env_map
+        self.compose_file = compose_file
+        self.bridge_dir = host_root() / "bridge"
+
+    def _pids(self, service: str) -> pathlib.Path:
+        return hostos.tempdir() / f"rdm-{service}" / "pids.txt"
+
+    def _log_dir(self, service: str) -> pathlib.Path:
+        path = hostos.tempdir() / f"rdm-{service}"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    # --- toolbox -------------------------------------------------------
+
+    def _bridge_installed(self) -> bool:
+        return (self.bridge_dir / "package.json").exists()
+
+    def _install_bridge(self) -> bool:
+        git = _host_bin("git")
+        npm = _host_bin("npm")
+        if git is None or npm is None:
+            print("host runtime: нужны git и node/npm на PATH", file=sys.stderr)
+            return False
+        self.bridge_dir.parent.mkdir(parents=True, exist_ok=True)
+        steps = [
+            [git, "clone", BRIDGE_REPO, str(self.bridge_dir)],
+            [git, "-C", str(self.bridge_dir), "checkout", BRIDGE_COMMIT],
+            [npm, "ci"],
+            [npm, "run", "build"],
+            [npm, "run", "setup:native"],
+        ]
+        for argv in steps:
+            result = _run_quiet(argv, timeout=900)
+            if result.returncode != 0:
+                print(f"host runtime: bridge install failed: {' '.join(argv)}\n{result.stderr.strip()[:400]}", file=sys.stderr)
+                return False
+        self._warm_native_cache()
+        return True
+
+    def _warm_native_cache(self, timeout: float = 240.0) -> None:
+        """Прогрев bun-transpile кэша после установки.
+
+        Воркер моста импортирует весь opencode-monorepo: холодный прогон на
+        Windows занимает >30s — а upstream-таймаут старта воркера хардкоднут
+        ровно в 30s и убивает первый запуск (opencodeClient.ts). Спавним тот
+        же `bun entry.ts` с env-формой workerEnvironment и ждём ready-handshake:
+        кэш пишется в <state>/home/cache/bun/@t@ и следующий старт идёт по
+        горячему. Best-effort: фейл прогрева не ломает install — watchdog
+        дотранспилирует на втором respawn'е.
+        """
+        buns = [
+            b for b in self.bridge_dir.glob("node_modules/@oven/bun-*/bin/bun*")
+            if b.is_file() and (sys.platform == "win32") == (b.suffix == ".exe")
+        ]
+        entry = self.bridge_dir / ".opencode-runtime" / "packages" / "opencode" / ".mcp-toolbox" / "entry.ts"
+        if not buns or not entry.exists():
+            return
+        home = host_root() / "state" / "home"
+        try:
+            (home / "tmp").mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT") if os.environ.get(k)}
+        env.update(
+            {
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "XDG_CONFIG_HOME": str(home / "config"),
+                "XDG_DATA_HOME": str(home / "data"),
+                "XDG_STATE_HOME": str(home / "state"),
+                "XDG_CACHE_HOME": str(home / "cache"),
+                "APPDATA": str(home / "config"),
+                "LOCALAPPDATA": str(home / "data"),
+                "TMPDIR": str(home / "tmp"),
+                "TEMP": str(home / "tmp"),
+                "TMP": str(home / "tmp"),
+                "OPENCODE_DISABLE_MODELS_FETCH": "true",
+                "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+                "OPENCODE_PURE": "true",
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "true",
+                "OPENCODE_DISABLE_EXTERNAL_SKILLS": "true",
+                "OPENCODE_DISABLE_CLAUDE_CODE": "true",
+                "OPENCODE_DISABLE_LSP_DOWNLOAD": "true",
+            }
+        )
+        root = self.env_map.get("PROJECT_DIR") or str(host_root())
+        try:
+            proc = subprocess.Popen(
+                [str(buns[0]), str(entry), json.dumps({"root": root, "permissions": None, "lsp": False, "formatter": False})],
+                cwd=str(entry.parents[1]),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except OSError:
+            return
+        lines: queue.Queue[str] = queue.Queue()
+        threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout], daemon=True).start()
+        deadline = time.monotonic() + timeout
+        ready = False
+        while not ready and time.monotonic() < deadline:
+            try:
+                line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            ready = '"type":"ready"' in line
+            if proc.poll() is not None:
+                break
+        proc.kill()
+        if not ready:
+            print("host runtime: bun transpile cache не прогрет — первый старт toolbox может уйти на restart", file=sys.stderr)
+
+    def _toolbox_argv(self) -> list[str] | None:
+        npm = _host_bin("npm")
+        return [npm, "run", "start:http"] if npm else None
+
+    def toolbox_up(self, recreate: bool = False) -> int:
+        self.toolbox_stop()
+        if not self._bridge_installed() and not self._install_bridge():
+            return 1
+        argv = self._toolbox_argv()
+        if argv is None:
+            print("host runtime: npm не найден на PATH", file=sys.stderr)
+            return 1
+        self._free_bridge_port()
+        log_dir = self._log_dir("toolbox")
+        (host_root() / "state").mkdir(parents=True, exist_ok=True)
+        env = _toolbox_env(self.env_map, self.env_map.get("PROJECT_DIR", ""))
+        pid = hostos.spawn(
+            argv,
+            cwd=self.bridge_dir,
+            stdout_path=log_dir / "stdout.log",
+            stderr_path=log_dir / "stderr.log",
+            env=env,
+        )
+        procman._write_entries(self._pids("toolbox"), [(pid, hostos.create_time(pid), TOOLBOX_MARKER)])
+        return 0
+
+    def _free_bridge_port(self) -> None:
+        """Освободить :8787 для host-моста.
+
+        Свои сироты снимаются по маркерам; держатель без наших маркеров —
+        типично docker-toolbox, оживлённый сиротой-стражем старого кода.
+        Гасим контейнер через compose: иначе мост вечно падает в EADDRINUSE,
+        а watchdog репортит ложный ok (порт отвечает чужим процессом).
+        """
+        procman._free_port(BRIDGE_PORT, (TOOLBOX_MARKER, _TUNNEL_MARKER))
+        if hostos.find_pid_by_port(BRIDGE_PORT) is None or self.compose_file is None:
+            return
+        if docker_available():
+            docker.compose("stop", "toolbox", compose_file=self.compose_file)
+        owner = hostos.find_pid_by_port(BRIDGE_PORT)
+        if owner is not None:
+            print(f"host runtime: :{BRIDGE_PORT} занят чужим pid={owner} — мост может не подняться", file=sys.stderr)
+
+    def _bridge_owns_port(self) -> bool:
+        """Порт :8787 слушает именно наш мост, а не чужой процесс на том же порту."""
+        return procman.port_owned_by(BRIDGE_PORT, "dist/index.js", self.bridge_dir)
+
+    def toolbox_state(self) -> str:
+        entries = procman._read_entries(self._pids("toolbox"))
+        if not any(procman._owned(pid, recorded, TOOLBOX_MARKER) for pid, recorded, _ in entries):
+            return "missing"
+        return "ok" if self._bridge_owns_port() else "unhealthy"
+
+    def toolbox_healthy(self) -> bool:
+        return self.toolbox_state() == "ok"
+
+    def toolbox_stop(self) -> None:
+        procman.stop_daemon(self._pids("toolbox"), TOOLBOX_MARKER)
+
+    def stack_up(self) -> int:
+        return self.toolbox_up()
+
+    def stack_down(self) -> int:
+        self.toolbox_stop()
+        self.tunnels_stop()
+        return 0
+
+    # --- tunnels -------------------------------------------------------
+
+    def _tunnel_argv(self, service: str) -> list[str] | None:
+        if service == "relay":
+            lt = _host_bin("lt") or _host_bin("localtunnel")
+            argv = [lt] if lt else [_host_bin("npx") or "npx", "-y", "localtunnel"]
+            argv += ["--port", str(procman.INGRESS_PORT), "--local-host", "127.0.0.1"]
+            subdomain = (self.env_map.get("RELAY_SUBDOMAIN") or "").strip()
+            if subdomain:
+                argv += ["--subdomain", subdomain]
+            return argv
+        cloudflared = _host_bin("cloudflared")
+        if cloudflared is None:
+            return None
+        if service == "cloudflared-preview":
+            origin = (self.env_map.get("PREVIEW_ORIGIN") or "").strip() or f"http://127.0.0.1:{BRIDGE_PORT + 1}"
+            origin = origin.replace("host.docker.internal", "127.0.0.1")
+            return [cloudflared, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", origin]
+        tail = (self.env_map.get("TUNNEL_TAIL") or "").strip()
+        if tail:
+            return [cloudflared, "tunnel", "--no-autoupdate", *shlex.split(tail)]
+        return [cloudflared, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{procman.INGRESS_PORT}"]
+
+    def tunnel_up(self, service: str, recreate: bool = False) -> int:
+        procman.stop_daemon(self._pids(service))
+        argv = self._tunnel_argv(service)
+        if argv is None:
+            print(f"host runtime: {service} — cloudflared не найден на PATH", file=sys.stderr)
+            return 1
+        log_dir = self._log_dir(service)
+        marker = _RELAY_MARKER if service == "relay" else _TUNNEL_MARKER
+        pid = hostos.spawn(argv, stdout_path=log_dir / "stdout.log", stderr_path=log_dir / "stderr.log")
+        procman._write_entries(self._pids(service), [(pid, hostos.create_time(pid), marker)])
+        return 0
+
+    def tunnels_stop(self) -> None:
+        for service in TUNNEL_SERVICES:
+            procman.stop_daemon(self._pids(service))
+
+    def logs(self, service: str, tail: int = 200) -> str:
+        return _read_tail(hostos.tempdir() / f"rdm-{service}", tail)
+
+    # --- artifacts ------------------------------------------------------
+
+    def emit_artifacts(self, profile, name: str, agents: str) -> bool:
+        try:
+            if profile.toolchain:
+                refs = host_root() / "tools" / "refs"
+                refs.mkdir(parents=True, exist_ok=True)
+                (refs / f"{name}.list").write_text(profile.toolchain + "\n", encoding="utf-8")
+            agent_dir = host_root() / "agent"
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            (agent_dir / "AGENTS.md").write_text(agents, encoding="utf-8")
+            devbox_dir = pathlib.Path(profile.project_dir) / ".devbox"
+            devbox_dir.mkdir(parents=True, exist_ok=True)
+            (devbox_dir / "AGENTS.md").write_text(agents, encoding="utf-8")
+        except OSError as error:
+            print(f"host runtime: артефакты не записаны: {error}", file=sys.stderr)
+            return False
+        return True
+
+    def gitleaks(self, profile, name: str, log_root: pathlib.Path, config: pathlib.Path) -> None:
+        gitleaks = _host_bin("gitleaks")
+        if gitleaks is None:
+            return
+        argv = [
+            gitleaks, "detect", "--source", profile.project_dir, "--no-git",
+            "--config", str(config), "--report-format", "json",
+            "--report-path", str(log_root / f"gitleaks-{name}.json"), "--exit-code", "0",
+        ]
+        try:
+            hostos.spawn(
+                argv,
+                stdout_path=log_root / f"gitleaks-{name}.out",
+                stderr_path=log_root / f"gitleaks-{name}.err",
+            )
+        except OSError:
+            pass
+
+    def status(self) -> str:
+        lines = []
+        for service in ("toolbox", *TUNNEL_SERVICES):
+            for pid, recorded, marker in procman._read_entries(self._pids(service)):
+                alive = "Up" if procman._owned(pid, recorded, marker) else "dead"
+                lines.append(f"rdm-{service} {alive} pid {pid}\n")
+        return "".join(lines)
+
+
+class WslBackend(HostBackend):
+    """Toolbox внутри WSL2-дистрибутива; туннели — как у host (Windows-сторона).
+
+    localhostForwarding отдаёт :8787 дистрибутива на 127.0.0.1 Windows, поэтому
+    ingress/пробы не меняются. Experimental: не прогонялся end-to-end.
+    """
+
+    name = "wsl"
+
+    def __init__(self, env_map: dict[str, str], distro: str) -> None:
+        super().__init__(env_map)
+        self.distro = distro
+
+    def _wsl(self, *args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+        return _run_quiet(["wsl", "-d", self.distro, "--", *args], timeout=timeout)
+
+    @staticmethod
+    def _wsl_path(win_path: str) -> str:
+        """D:\\Sources\\x → /mnt/d/Sources/x."""
+        normalized = win_path.replace("\\", "/")
+        if len(normalized) > 2 and normalized[1] == ":":
+            return f"/mnt/{normalized[0].lower()}{normalized[2:]}"
+        return normalized
+
+    def _bridge_installed(self) -> bool:
+        # тильда разворачивается только внутри bash — через -c, не прямым exec
+        return self._wsl("bash", "-c", "test -f ~/.devbox/bridge/package.json").returncode == 0
+
+    def _install_bridge(self) -> bool:
+        script = (
+            "mkdir -p ~/.devbox && "
+            f"git clone {BRIDGE_REPO} ~/.devbox/bridge && "
+            f"cd ~/.devbox/bridge && git checkout {BRIDGE_COMMIT} && "
+            "npm ci && npm run build && npm run setup:native"
+        )
+        result = self._wsl("bash", "-lc", script, timeout=900)
+        if result.returncode != 0:
+            print(f"wsl runtime: bridge install failed: {result.stderr.strip()[:400]}", file=sys.stderr)
+            return False
+        return True
+
+    def _linux_pid(self) -> int | None:
+        result = self._wsl("bash", "-c", "cat ~/.devbox/state/toolbox.pid 2>/dev/null")
+        try:
+            return int(result.stdout.strip())
+        except ValueError:
+            return None
+
+    def toolbox_up(self, recreate: bool = False) -> int:
+        self.toolbox_stop()
+        if not self._bridge_installed() and not self._install_bridge():
+            return 1
+        procman._free_port(BRIDGE_PORT, (TOOLBOX_MARKER, _TUNNEL_MARKER))
+        log_dir = self._log_dir("toolbox")
+        env = _toolbox_env(self.env_map, self._wsl_path(self.env_map.get("PROJECT_DIR", "")))
+        exports = " ".join(f"{key}={shlex.quote(value)}" for key, value in env.items() if key.startswith(("OPENCODE_", "GIT_", "TOOLCHAIN", "SETUP_")))
+        script = (
+            "mkdir -p ~/.devbox/state && cd ~/.devbox/bridge && "
+            f"{exports} nohup npm run start:http >>~/.devbox/state/toolbox.log 2>&1 & "
+            "echo $! > ~/.devbox/state/toolbox.pid"
+        )
+        pid = hostos.spawn(
+            ["wsl", "-d", self.distro, "--", "bash", "-c", script],
+            stdout_path=log_dir / "stdout.log",
+            stderr_path=log_dir / "stderr.log",
+        )
+        procman._write_entries(self._pids("toolbox"), [(pid, hostos.create_time(pid), "wsl")])
+        return 0
+
+    def toolbox_state(self) -> str:
+        linux_pid = self._linux_pid()
+        if linux_pid is None:
+            return "missing"
+        if self._wsl("kill", "-0", str(linux_pid)).returncode != 0:
+            return "missing"
+        from rdm import netprobe
+
+        return "ok" if netprobe.can_connect(BRIDGE_PORT) else "unhealthy"
+
+    def toolbox_stop(self) -> None:
+        linux_pid = self._linux_pid()
+        if linux_pid is not None:
+            self._wsl("kill", str(linux_pid))
+        procman.stop_daemon(self._pids("toolbox"), "wsl")
+
+    def _wsl_stdin(self, script: str, input_text: str) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                ["wsl", "-d", self.distro, "--", "bash", "-c", script],
+                input=input_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return subprocess.CompletedProcess([], 127, "", "spawn failed")
+
+    def emit_artifacts(self, profile, name: str, agents: str) -> bool:
+        if self._wsl("bash", "-c", "mkdir -p ~/.devbox/tools/refs ~/.devbox/agent").returncode != 0:
+            print("wsl runtime: каталоги артефактов не созданы", file=sys.stderr)
+            return False
+        if profile.toolchain:
+            refs = self._wsl_stdin(f"cat > ~/.devbox/tools/refs/{name}.list", profile.toolchain + "\n")
+            if refs.returncode != 0:
+                print("wsl runtime: refs тулчейнов не записаны", file=sys.stderr)
+                return False
+        if self._wsl_stdin("cat > ~/.devbox/agent/AGENTS.md", agents).returncode != 0:
+            print("wsl runtime: /agent/AGENTS.md не записан", file=sys.stderr)
+            return False
+        try:
+            devbox_dir = pathlib.Path(profile.project_dir) / ".devbox"
+            devbox_dir.mkdir(parents=True, exist_ok=True)
+            (devbox_dir / "AGENTS.md").write_text(agents, encoding="utf-8")
+        except OSError as error:
+            print(f"wsl runtime: .devbox/AGENTS.md не записан: {error}", file=sys.stderr)
+            return False
+        return True
+
+
+def backend_for(
+    env_map: dict[str, str],
+    compose_file: str | None = None,
+) -> DockerBackend | HostBackend | WslBackend:
+    """Бэкенд по RUNTIME из env_map; compose_file нужен только docker-ветке."""
+    name = resolve(env_map)
+    if name == "docker":
+        from rdm.freeze import app_dir
+
+        return DockerBackend(compose_file or str(app_dir() / "docker-compose.yml"))
+    if name == "podman":
+        from rdm.freeze import app_dir
+
+        return PodmanBackend(compose_file or str(app_dir() / "docker-compose.yml"))
+    if name == "wsl":
+        distros = wsl_distros()
+        distro = (env_map.get("WSL_DISTRO") or "").strip() or (distros[0] if distros else "Ubuntu")
+        return WslBackend(env_map, distro)
+    return HostBackend(env_map, compose_file=compose_file)

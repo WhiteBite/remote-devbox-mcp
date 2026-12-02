@@ -82,7 +82,7 @@ def test_docker_absent_returns_127(monkeypatch):
     def boom(*args, **kwargs):
         raise FileNotFoundError("docker")
 
-    monkeypatch.setattr(docker.subprocess, "run", boom)
+    monkeypatch.setattr(docker.subprocess, "Popen", boom)
     assert docker.compose("ps").returncode == 127
     assert docker.run("info").returncode == 127
 

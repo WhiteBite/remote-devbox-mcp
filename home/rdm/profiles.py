@@ -130,6 +130,8 @@ class Profile:
     host_services: tuple[HostService, ...] = ()
     runner_commands: tuple[RunnerCommand, ...] = ()
     runner_port: int | None = None
+    host_access: str = "off"
+    host_mcp_port: int | None = None
     allowed_ports: tuple[int, ...] = ()
     port_ranges: tuple[tuple[int, int], ...] = ()
     port_deny: tuple[int, ...] = ()
@@ -151,6 +153,8 @@ _TOP_KEYS = {
     "hostservices": "host_services",
     "runnercommands": "runner_commands",
     "runnerport": "runner_port",
+    "hostaccess": "host_access",
+    "hostmcpport": "host_mcp_port",
     "allowedports": "allowed_ports",
     "portranges": "port_ranges",
     "portdeny": "port_deny",
@@ -323,6 +327,8 @@ def _build(values: Mapping[str, object]) -> Profile:
         host_services=tuple(_host_service(item) for item in _seq(values, "host_services")),
         runner_commands=tuple(_runner(item) for item in _seq(values, "runner_commands")),
         runner_port=_opt_int(values, "runner_port"),
+        host_access=_str(values, "host_access", "off").lower(),
+        host_mcp_port=_opt_int(values, "host_mcp_port"),
         allowed_ports=tuple(_int(item) for item in _seq(values, "allowed_ports")),
         port_ranges=tuple(_port_range(item) for item in _seq(values, "port_ranges")),
         port_deny=tuple(_int(item) for item in _seq(values, "port_deny")),
@@ -451,6 +457,13 @@ def validate(profile: Profile) -> list[str]:
     if profile.runner_commands and (not runner_port or runner_port < 1 or runner_port > 65535):
         problems.append("R11: $RunnerPort 1-65535")
 
+    host_access = profile.host_access
+    if host_access not in ("off", "diag", "admin"):
+        problems.append("R42: $HostAccess должен быть off, diag или admin")
+    hostmcp_port = profile.host_mcp_port
+    if host_access != "off" and hostmcp_port is not None and (hostmcp_port < 1 or hostmcp_port > 65535):
+        problems.append("R43: $HostMcpPort 1-65535")
+
     allowed: list[int] = []
     for port in profile.allowed_ports:
         if port < 1 or port > 65535:
@@ -473,6 +486,8 @@ def validate(profile: Profile) -> list[str]:
             protected.update((service.port, service.port + 1))
     if runner_port:
         protected.update((runner_port, runner_port + 1))
+    if host_access != "off":
+        protected.update(((hostmcp_port or 8801), (hostmcp_port or 8801) + 1))
     ordered: list[tuple[int, int]] = []
     for lo, hi in ranges:
         if not 1 <= lo <= 65535 or not 1 <= hi <= 65535:

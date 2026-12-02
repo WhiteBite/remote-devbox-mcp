@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from rdm import cli, hostos, ports, procman
+from rdm import cli, docker, hostos, netprobe, ports, procman
 
 
 def _profile_json(root, **overrides) -> str:
@@ -51,10 +51,10 @@ def _setup(monkeypatch, tmp_path):
         logs = "Visit it at https://abc123.trycloudflare.com\n" if "logs" in args else ""
         return subprocess.CompletedProcess(["docker"], 0, stdout=logs, stderr="")
 
-    monkeypatch.setattr(cli.docker, "compose", fake_compose)
-    monkeypatch.setattr(cli.netprobe, "probe_http", lambda url, token, timeout=10.0: 200)
-    monkeypatch.setattr(cli.docker, "compose_ps", lambda *a, **k: "rdm-toolbox healthy")
-    monkeypatch.setattr(cli.docker, "run", lambda *a, **k: calls["docker_run"].append(a) or subprocess.CompletedProcess(["docker"], 0, stdout="", stderr=""))
+    monkeypatch.setattr(docker, "compose", fake_compose)
+    monkeypatch.setattr(netprobe, "probe_http", lambda url, token, timeout=10.0: 200)
+    monkeypatch.setattr(docker, "compose_ps", lambda *a, **k: "rdm-toolbox healthy")
+    monkeypatch.setattr(docker, "run", lambda *a, **k: calls["docker_run"].append(a) or subprocess.CompletedProcess(["docker"], 0, stdout="", stderr=""))
     monkeypatch.setattr(cli.procman, "restart_host_services", lambda *a, **k: calls["restart"].append(a) or [])
     monkeypatch.setattr(cli.procman, "stop_host_services", lambda *a, **k: calls["stop"].append(a))
     monkeypatch.setattr(cli.procman, "stop_ingress", lambda *a, **k: calls["ingress"].append("stop"))
@@ -224,7 +224,7 @@ def test_full_down_fails_when_compose_down_fails(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path)
     cli.ENV_FILE.write_text("ACTIVE_PROFILE=p1\n", encoding="utf-8")
     monkeypatch.setattr(
-        cli.docker, "compose",
+        docker, "compose",
         lambda *a, **k: subprocess.CompletedProcess(["docker"], 1, "", "compose failed"),
     )
     assert cli.main(["full-down"]) == 1
@@ -422,7 +422,7 @@ def test_allow_aborts_on_profile_problem_without_write(monkeypatch, tmp_path):
 def test_use_fails_when_compose_up_fails(monkeypatch, tmp_path):
     projects, _ = _setup(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        cli.docker, "compose",
+        docker, "compose",
         lambda *a, **k: subprocess.CompletedProcess(["docker"], 1, "", "compose failed"),
     )
     (projects / "p1.json").write_text(_profile_json(tmp_path), encoding="utf-8")
@@ -432,7 +432,7 @@ def test_use_fails_when_compose_up_fails(monkeypatch, tmp_path):
 def test_use_fails_when_agent_artifacts_fail(monkeypatch, tmp_path):
     projects, calls = _setup(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        cli.docker, "run",
+        docker, "run",
         lambda *a, **k: subprocess.CompletedProcess(["docker"], 1, "", "docker: error"),
     )
     (projects / "p1.json").write_text(_profile_json(tmp_path, toolchain="node22"), encoding="utf-8")
@@ -461,7 +461,7 @@ def test_use_workspace_agents_md_failure_is_not_fatal(monkeypatch, tmp_path, cap
             return subprocess.CompletedProcess(["docker"], 1, "", "docker: error")
         return subprocess.CompletedProcess(["docker"], 0, "", "")
 
-    monkeypatch.setattr(cli.docker, "run", fail_workspace)
+    monkeypatch.setattr(docker, "run", fail_workspace)
     assert cli.main(["use", "p1"]) == 0
     assert "/workspace/.devbox/AGENTS.md" in capsys.readouterr().err
     assert calls["gitleaks"] != []
@@ -470,7 +470,7 @@ def test_use_workspace_agents_md_failure_is_not_fatal(monkeypatch, tmp_path, cap
 def test_start_without_name_fails_when_compose_up_fails(monkeypatch, tmp_path):
     _, calls = _setup(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        cli.docker, "compose",
+        docker, "compose",
         lambda *a, **k: subprocess.CompletedProcess(["docker"], 1, "", "compose failed"),
     )
     assert cli.main(["start"]) == 1
@@ -490,7 +490,7 @@ def test_issue_tokens_fails_when_compose_up_fails(monkeypatch, tmp_path):
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        cli.docker, "compose",
+        docker, "compose",
         lambda *a, **k: subprocess.CompletedProcess(["docker"], 1, "", "compose failed"),
     )
     assert cli.main(["issue-tokens"]) == 1
@@ -500,7 +500,7 @@ def test_preview_fails_when_compose_up_fails(monkeypatch, tmp_path):
     _setup(monkeypatch, tmp_path)
     cli.ENV_FILE.write_text("PREVIEW_ORIGIN=http://host.docker.internal:8080\n", encoding="utf-8")
     monkeypatch.setattr(
-        cli.docker, "compose",
+        docker, "compose",
         lambda *a, **k: subprocess.CompletedProcess(["docker"], 1, "", "compose failed"),
     )
     assert cli.main(["preview"]) == 1
@@ -537,7 +537,7 @@ def test_start_manifest_refreshed_after_compose_up(monkeypatch, tmp_path, capsys
         logs = "Visit it at https://abc123.trycloudflare.com\n" if up["done"] else ""
         return subprocess.CompletedProcess(["docker"], 0, stdout=logs, stderr="")
 
-    monkeypatch.setattr(cli.docker, "compose", fake_compose)
+    monkeypatch.setattr(docker, "compose", fake_compose)
     assert cli.main(["start", "p1"]) == 0
     assert "https://abc123.trycloudflare.com" in capsys.readouterr().out
     manifest = json.loads(cli.MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -688,7 +688,8 @@ def test_clean_tools_delegates(monkeypatch):
     import rdm.clean_tools as clean_tools
 
     seen: list[bool] = []
-    monkeypatch.setattr(clean_tools, "clean_tools", lambda: seen.append(True) or 0)
+    monkeypatch.setattr(clean_tools, "clean_tools", lambda **k: seen.append(True) or 0)
+    monkeypatch.setattr(cli.runtime, "resolve", lambda env_map: "docker")
 
     assert cli.main(["clean-tools"]) == 0
 

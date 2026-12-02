@@ -13,6 +13,9 @@
 #     ./mcp run --auto bash '{"command":"./gradlew test"}'
 #     ./mcp schema edit
 #     ./mcp --conf mybox check
+#
+# Приоритет: env > конфиг. MCP_URL=... ./mcp check работает и при живом conf —
+# переменные окружения перекрывают значения из файла.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,10 +33,19 @@ else
   CONF="${MCP_CONF:-$HOME/.remote-devbox-mcp.conf}"
 fi
 
+# Снимок env до source: конфиг не должен затирать явно заданные переменные
+_ENV_MCP_URL="${MCP_URL:-}"
+_ENV_MCP_TOKEN="${MCP_TOKEN:-}"
+_ENV_MCP_TIMEOUT="${MCP_TIMEOUT:-}"
+
 if [[ -f "$CONF" ]]; then
   # shellcheck disable=SC1090
   set -a; source "$CONF"; set +a
 fi
+
+MCP_URL="${_ENV_MCP_URL:-${MCP_URL:-}}"
+MCP_TOKEN="${_ENV_MCP_TOKEN:-${MCP_TOKEN:-}}"
+MCP_TIMEOUT="${_ENV_MCP_TIMEOUT:-${MCP_TIMEOUT:-}}"
 
 if [[ -z "${MCP_URL:-}" ]]; then
   echo "MCP_URL не задан. Создай $CONF из mcp.conf.example" >&2

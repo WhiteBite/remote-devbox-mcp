@@ -26,6 +26,7 @@ _UI_MARKER = "ui --server"
 _WATCHDOG_MARKER = " watch"
 _GATEWAY_MARKER = " gateway"
 _RUNNER_MARKER = " runner" if getattr(sys, "frozen", False) else "runner-mcp.py"
+_HOSTMCP_MARKER = " hostmcp" if getattr(sys, "frozen", False) else "host-mcp.py"
 _CHILD_ENV_KEYS = (
     "PATH",
     "SYSTEMROOT",
@@ -126,18 +127,49 @@ def _owned(pid: int, recorded: float | None, marker: str) -> bool:
     return hostos.owned(pid, recorded, marker)
 
 
-def _free_port(port: int) -> None:
+def _free_port(port: int, extra_markers: tuple[str, ...] = ()) -> None:
     """Снять с порта осиротевший наш процесс: иначе новый не забиндится и умрёт молча."""
     pid = hostos.find_pid_by_port(port)
     if pid is None:
         return
     if (
         hostos.cmdline_matches(pid, _RUNNER_MARKER)
+        or hostos.cmdline_matches(pid, _HOSTMCP_MARKER)
         or hostos.cmdline_matches(pid, _PROXY_MARKER)
         or hostos.cmdline_matches(pid, _UI_MARKER)
         or hostos.cmdline_matches(pid, _GATEWAY_MARKER)
+        or any(hostos.cmdline_matches(pid, marker) for marker in extra_markers)
     ):
         hostos.kill_tree(pid)
+
+
+def port_owned_by(port: int, marker: str, cwd: pathlib.Path | None = None) -> bool:
+    """Порт слушает процесс с cmdline-маркером (и cwd, если задан).
+
+    Без psutil cwd недоступен — падаем на слабую проверку connect."""
+    owner = hostos.find_pid_by_port(port)
+    if owner is None:
+        return False
+    proc_cwd = hostos.process_cwd(owner)
+    if proc_cwd is None:
+        from rdm import netprobe
+
+        return netprobe.can_connect(port)
+    if cwd is not None:
+        try:
+            if pathlib.Path(proc_cwd) != cwd:
+                return False
+        except OSError:
+            return False
+    return hostos.cmdline_matches(owner, marker)
+
+
+def stop_daemon(pids_path: pathlib.Path, marker: str = "") -> None:
+    """Общая остановка по pid-файлу: убить записанные деревья и снять файл."""
+    for pid, recorded, recorded_marker in _read_entries(pids_path):
+        if _owned(pid, recorded, marker or recorded_marker):
+            hostos.kill_tree(pid)
+    pids_path.unlink(missing_ok=True)
 
 
 def stop_host_services(profile_name: str) -> None:
@@ -311,7 +343,9 @@ def stop_watchdog() -> None:
     path = watchdog_pids_path()
     for pid, recorded, _ in _read_entries(path):
         if _owned(pid, recorded, _WATCHDOG_MARKER):
-            hostos.kill_tree(pid)
+            # без /T: respawn'нутые watchdog'ом сервисы (ingress, host-services)
+            # живут по своим pid-файлам и не должны падать вместе с ним
+            hostos.kill(pid)
     path.unlink(missing_ok=True)
 
 

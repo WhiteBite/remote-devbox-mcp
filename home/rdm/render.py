@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 
 from rdm import ports
 from rdm.profiles import BRIDGE_PORT, Profile, runner_kill_tool_name, runner_tool_name
@@ -13,6 +14,39 @@ _PERMISSIONS_JSON = {
     "readonly": '{"write":"deny","edit":"deny","apply_patch":"deny","bash":"deny","webfetch":"deny"}',
     "full": '{"write":"allow","edit":"allow","apply_patch":"allow","bash":"allow","webfetch":"allow"}',
 }
+
+# файловые тулы, на которые распространяется deny_mounts-analog через permission
+# glob'ы; bash сюда не входит — его паттерн это строка команды, не путь
+_DENY_GLOB_TOOLS = ("read", "write", "edit", "apply_patch", "glob", "grep")
+
+
+def _permissions_json(profile: Profile) -> str | None:
+    """Mode-пермишены + deny_mounts как permission-glob'ы.
+
+    В docker-режиме deny_mounts закрыты маунтами (/dev/null/tmpfs) — паттерны
+    дублируют их на случай host/wsl-рантайма, где маунтов нет. findLast в
+    Permission.evaluate берёт ПОСЛЕДНЕЕ подходящее правило — deny-паттерны
+    идут после `*` и потому выигрывают у базового allow.
+    Паттерны эмитятся в двух формах: абсолютный хост-путь (host/wsl, root =
+    project_dir) и /workspace-путь (docker-контейнер).
+    """
+    base = _PERMISSIONS_JSON.get(profile.mode)
+    if not profile.deny_mounts:
+        return base
+    rules: dict[str, object] = json.loads(base) if base else {}
+    root = profile.project_dir.replace("\\", "/").rstrip("/")
+    deny_patterns: dict[str, str] = {}
+    for mount in profile.deny_mounts:
+        rel = mount.replace("\\", "/").lstrip("/")
+        for prefix in (f"{root}/{rel}", f"/workspace/{rel}"):
+            deny_patterns[prefix] = "deny"
+            deny_patterns[f"{prefix}/*"] = "deny"
+    for tool in _DENY_GLOB_TOOLS:
+        existing = rules.get(tool, {})
+        if isinstance(existing, str):
+            existing = {"*": existing}
+        rules[tool] = {**existing, **deny_patterns}
+    return json.dumps(rules, separators=(",", ":"), ensure_ascii=False)
 
 _BRIDGE_TOOLS: list[dict[str, object]] = [
     {"name": "read", "mutating": False},
@@ -48,7 +82,7 @@ def env_fields(profile: Profile, name: str, tunnel_token: str) -> dict[str, str 
         "ALLOWED_PORTS": ",".join(str(port) for port in policy.allowed),
         "ALLOWED_PORT_RANGES": ",".join(f"{lo}-{hi}" for lo, hi in policy.ranges),
         "DENIED_PORTS": ",".join(str(port) for port in policy.denied),
-        "OPENCODE_MCP_PERMISSIONS": _PERMISSIONS_JSON.get(profile.mode),
+        "OPENCODE_MCP_PERMISSIONS": _permissions_json(profile),
         "SETUP_SCRIPT_B64": setup_script_b64(profile, name),
         "TUNNEL_TAIL": tunnel_tail(tunnel_token),
         "ACTIVE_PROFILE": name,
@@ -85,6 +119,22 @@ def build_setup_script(profile: Profile, profile_name: str) -> str:
 
 def setup_script_b64(profile: Profile, profile_name: str) -> str:
     return base64.b64encode(build_setup_script(profile, profile_name).encode("utf-8")).decode("ascii")
+
+
+HOSTMCP_DIAG_TOOLS = (
+    "host_system_info", "host_disk_usage", "host_processes", "host_services",
+    "host_net_summary", "host_net_test", "host_net_listeners", "host_file_read",
+)
+HOSTMCP_ADMIN_TOOLS = (
+    "host_package_search", "host_package_install", "host_package_remove",
+    "host_clean_temp", "host_service_control",
+)
+
+
+def hostmcp_tools(tier: str) -> tuple[str, ...]:
+    if tier == "admin":
+        return HOSTMCP_DIAG_TOOLS + HOSTMCP_ADMIN_TOOLS
+    return HOSTMCP_DIAG_TOOLS
 
 
 def build_manifest(
@@ -190,6 +240,16 @@ def build_manifest(
             "note": "toolchains in /opt/tools volume",
         },
     }
+    if profile.host_access != "off":
+        hostmcp_port = profile.host_mcp_port or ports.DEFAULT_HOSTMCP_PORT
+        manifest["host_access"] = {
+            "tier": profile.host_access,
+            "port": hostmcp_port,
+            "path": f"/p/{hostmcp_port}/mcp",
+            "token": "HOST_TOKEN",
+            "tools": list(hostmcp_tools(profile.host_access)),
+            "warning": "операции выполняются на машине оператора без контейнерной изоляции",
+        }
     if profile.exposed_mcps:
         manifest["exposed_mcps"] = [
             {"name": mcp.name, "mode": mcp.mode, "tools": list(mcp.tool_allow)}
@@ -224,6 +284,16 @@ def render_agents_md(
         "\n".join(runner_lines) or "- (нет)",
         "## Scripts",
         "\n".join(script_lines) or "- (нет)",
+    ]
+    if profile.host_access != "off":
+        hostmcp_port = profile.host_mcp_port or ports.DEFAULT_HOSTMCP_PORT
+        parts += [
+            "## Host access (machine of the operator)",
+            f"- tier: {profile.host_access}; endpoint: /p/{hostmcp_port}/mcp (HOST_TOKEN)",
+            "- ВНИМАНИЕ: эти тулы работают с реальным ПК оператора, а не с контейнером.",
+            "- tools: " + ", ".join(hostmcp_tools(profile.host_access)),
+        ]
+    parts += [
         "## Back-pointers",
         "- repo: https://github.com/WhiteBite/remote-devbox-mcp",
         "- skill: skills/remote-devbox/SKILL.md",

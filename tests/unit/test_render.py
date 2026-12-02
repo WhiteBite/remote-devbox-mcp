@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 import pathlib
 from dataclasses import replace
 
@@ -289,6 +290,23 @@ def test_env_fields_none_means_remove():
     assert fields["PREVIEW_ORIGIN"] is None
     assert fields["UI_PORT"] is None
     assert fields["OPENCODE_MCP_PERMISSIONS"].startswith('{"write":"deny"')
+
+
+def test_env_fields_deny_mounts_in_permissions():
+    profile = Profile(project_dir="d:/work/example", mode="readonly", deny_mounts=(".env", "secrets"))
+    rules = json.loads(env_fields(profile, "p", "")["OPENCODE_MCP_PERMISSIONS"])
+    assert rules["write"]["*"] == "deny"
+    assert rules["read"]["d:/work/example/.env"] == "deny"
+    assert rules["read"]["/workspace/secrets/*"] == "deny"
+    assert rules["glob"]["d:/work/example/secrets"] == "deny"
+    assert rules["bash"] == "deny"
+
+
+def test_env_fields_permissions_without_deny_mounts():
+    profile = Profile(project_dir="d:/work/example", mode="full")
+    assert env_fields(profile, "p", "")["OPENCODE_MCP_PERMISSIONS"] == (
+        '{"write":"allow","edit":"allow","apply_patch":"allow","bash":"allow","webfetch":"allow"}'
+    )
 
 
 def test_agents_md_projects_section():

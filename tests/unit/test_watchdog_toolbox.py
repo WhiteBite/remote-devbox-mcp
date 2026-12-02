@@ -2,7 +2,7 @@ import types
 from pathlib import Path
 
 import pytest
-from rdm import cli, procman, watchdog
+from rdm import cli, docker, procman, watchdog
 
 
 def _arm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list:
@@ -16,14 +16,14 @@ def _arm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list:
     monkeypatch.setattr(procman, "host_services_recorded", lambda name: True)
     monkeypatch.setattr(watchdog.netprobe, "can_connect", lambda port: True)
     monkeypatch.setattr(watchdog.netprobe, "ingress_url", lambda env_map, compose_file: "http://tunnel.test")
-    monkeypatch.setattr(watchdog.docker, "compose_ps", lambda compose_file: "")
+    monkeypatch.setattr(docker, "compose_ps", lambda compose_file, **k: "")
     calls: list = []
 
     def _compose(*args, **kwargs):
         calls.append(args)
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(watchdog.docker, "compose", _compose)
+    monkeypatch.setattr(docker, "compose", _compose)
     return calls
 
 
@@ -44,7 +44,7 @@ def test_toolbox_missing_logged_once_but_retried_every_cycle(monkeypatch, tmp_pa
 
 def _arm_unhealthy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list:
     calls = _arm(monkeypatch, tmp_path)
-    monkeypatch.setattr(watchdog.docker, "compose_ps", lambda compose_file: "rdm-toolbox Up unhealthy")
+    monkeypatch.setattr(docker, "compose_ps", lambda compose_file, **k: "rdm-toolbox Up unhealthy")
     return calls
 
 

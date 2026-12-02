@@ -7,7 +7,7 @@ import os
 import pathlib
 import time
 
-from rdm import docker, hostos, netprobe, procman, profiles
+from rdm import envfile, hostos, netprobe, procman, profiles, runtime
 from rdm.freeze import app_dir
 
 _HOME = app_dir()
@@ -52,6 +52,33 @@ def _tunnel_service(env_map: dict[str, str], url: str) -> str:
     if url.endswith(".loca.lt"):
         return "relay"
     return "cloudflared-ingress"
+
+
+def _adopt_healthy_relay(
+    env_map: dict[str, str],
+    compose_file: str,
+    probed_url: str,
+    probe,
+    log_path: pathlib.Path,
+) -> bool:
+    """lt пересел на новый URL (прошлый субдомен занят или сессия умерла): живой
+    туннель adopt'им вместо force-recreate — recreate убивал рабочий вход.
+    """
+    actual = netprobe.ingress_url(env_map, compose_file)
+    if not actual or actual == probed_url or not actual.endswith(".loca.lt"):
+        return False
+    code = probe(f"{actual}/p/{profiles.BRIDGE_PORT}/healthz", env_map.get("MCP_BEARER_TOKEN"))
+    if code != 200:
+        return False
+    from rdm import cli as _cli
+
+    env = envfile.EnvFile.load(_cli.ENV_FILE)
+    env.set("RELAY_URL", actual)
+    env.write(_cli.ENV_FILE)
+    env_map["RELAY_URL"] = actual
+    _cli._refresh_manifest_from_env()
+    _log(log_path, f"relay adopted live url: {actual}")
+    return True
 
 
 def _host_services_stale(name: str) -> bool:
@@ -128,6 +155,12 @@ def run(
         while iterations is None or count < iterations:
             count += 1
             try:
+                # .env перечитываем каждую итерацию: INGRESS_MODE, RELAY_URL и
+                # ротированные токены меняются cli/tray после старта watch;
+                # иначе проба идёт по протухшему URL до ближайшего recreate
+                from rdm import cli as _cli
+
+                env_map.update(envfile.EnvFile.load(_cli.ENV_FILE).as_map())
                 if not netprobe.can_connect(procman.INGRESS_PORT):
                     if _cli_action_in_flight():
                         _log(log_path, "ingress proxy dead: cli action in flight, skip restart")
@@ -141,20 +174,22 @@ def run(
                         procman.start_ingress(_cli._ingress_env(fresh), _HOME)
                         _cli._refresh_manifest_from_env()
                         fails = 0
+                backend = runtime.backend_for(env_map, compose_file)
                 url = _probe_url(env_map, compose_file)
                 code = probe(f"{url}/p/{profiles.BRIDGE_PORT}/healthz", env_map.get("MCP_BEARER_TOKEN")) if url else 0
                 fails = fails + 1 if code != 200 else 0
                 if fails >= 3 and time.monotonic() - last_tunnel_recreate > TUNNEL_RECREATE_COOLDOWN_SECONDS:
                     service = _tunnel_service(env_map, url)
+                    if service == "relay" and _adopt_healthy_relay(
+                        env_map, compose_file, url, probe, log_path
+                    ):
+                        fails = 0
+                        continue
                     last_tunnel_recreate = time.monotonic()
                     fails = 0
                     if service:
                         _log(log_path, f"tunnel flap: recreate {service}")
-                        profile_flag = "relay" if service == "relay" else "cloudflare"
-                        docker.compose(
-                            "--profile", profile_flag, "up", "-d", "--force-recreate", service,
-                            compose_file=compose_file,
-                        )
+                        backend.tunnel_up(service, recreate=True)
                         from rdm import cli as _cli
 
                         # _await ждёт свежий URL в логах и перезаписывает RELAY_URL
@@ -183,10 +218,7 @@ def run(
                                 procman.start_gateway(profile, fresh["GATEWAY_TOKEN"], _HOME)
                             else:
                                 procman.stop_gateway()
-                ps = docker.compose_ps(compose_file)
-                toolbox_state_now = (
-                    "unhealthy" if "unhealthy" in ps else ("missing" if "toolbox" not in ps else "ok")
-                )
+                toolbox_state_now = backend.toolbox_state()
                 if toolbox_state_now != toolbox_state:
                     _log(log_path, f"toolbox state: {toolbox_state_now}")
                     toolbox_state = toolbox_state_now
@@ -195,11 +227,11 @@ def run(
                     cooled = time.monotonic() - last_toolbox_recreate > TOOLBOX_RECREATE_COOLDOWN_SECONDS
                     if unhealthy_runs >= UNHEALTHY_RUNS_BEFORE_RECREATE and cooled:
                         _log(log_path, "toolbox unhealthy: recreate")
-                        docker.compose("up", "-d", "--force-recreate", "toolbox", compose_file=compose_file)
+                        backend.toolbox_up(recreate=True)
                         unhealthy_runs = 0
                         last_toolbox_recreate = time.monotonic()
                 elif toolbox_state_now == "missing":
-                    docker.compose("up", "-d", "toolbox", compose_file=compose_file)
+                    backend.toolbox_up()
                 else:
                     unhealthy_runs = 0
             except (OSError, ValueError) as error:

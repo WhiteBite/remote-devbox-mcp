@@ -13,6 +13,7 @@ from rdm import freeze
 from rdm.profiles import BRIDGE_PORT, HostService, Profile
 
 DEFAULT_RUNNER_PORT = 8796
+DEFAULT_HOSTMCP_PORT = 8801
 DEFAULT_GATEWAY_PORT = 8794
 COCKPIT_PORT = 8793
 
@@ -67,6 +68,18 @@ def with_gateway_service(profile: Profile) -> Profile:
     return dataclasses.replace(profile, host_services=(*profile.host_services, service))
 
 
+def with_hostmcp_service(profile: Profile) -> Profile:
+    if profile.host_access == "off":
+        return profile
+    port = profile.host_mcp_port or DEFAULT_HOSTMCP_PORT
+    if freeze.FROZEN:
+        cmd = f'"{sys.executable}" hostmcp'
+    else:
+        cmd = "python host/host-mcp.py"
+    service = HostService(port=port, auth="bearer", cwd=str(freeze.app_dir()), cmd=cmd)
+    return dataclasses.replace(profile, host_services=(*profile.host_services, service))
+
+
 def compute_port_policy(profile: Profile) -> PortPolicy:
     runner_port = (profile.runner_port or DEFAULT_RUNNER_PORT) if profile.runner_commands else None
     self_authed = {
@@ -75,6 +88,8 @@ def compute_port_policy(profile: Profile) -> PortPolicy:
     }
     if runner_port is not None:
         self_authed.add(runner_port)
+    if profile.host_access != "off":
+        self_authed.add(profile.host_mcp_port or DEFAULT_HOSTMCP_PORT)
     if profile.exposed_mcps:
         self_authed.add(profile.gateway_port or DEFAULT_GATEWAY_PORT)
     allowed = set(profile.allowed_ports)

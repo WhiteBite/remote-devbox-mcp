@@ -65,6 +65,15 @@ def find_pid_by_port(port: int) -> int | None:
     return _netstat_parse(result.stdout.decode("utf-8", errors="replace"), port)
 
 
+def process_cwd(pid: int) -> str | None:
+    if psutil is None:
+        return None
+    try:
+        return psutil.Process(pid).cwd()
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return None
+
+
 def cmdline_matches(pid: int, marker: str) -> bool:
     if psutil is None or not marker:
         return False
@@ -218,6 +227,20 @@ def _reap_if_direct_child(pid: int) -> None:
         if reaped == pid:
             return
         time.sleep(0.05)
+
+
+def kill(pid: int) -> None:
+    """Убить один процесс без дерева: дети watchdog (ingress и прочие host-
+    сервисы) отслеживаются своими pid-файлами и не должны умирать вместе с
+    supervisor'ом — рестарт watch не должен ронять сервисы."""
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    _reap_if_direct_child(pid)
 
 
 def kill_tree(pid: int) -> None:

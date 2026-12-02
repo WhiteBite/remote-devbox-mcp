@@ -3,7 +3,7 @@ import types
 from pathlib import Path
 
 import pytest
-from rdm import cli, hostos, procman, profiles, watchdog
+from rdm import cli, docker, hostos, procman, profiles, watchdog
 
 
 def _arm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: list, runner_commands: tuple) -> Path:
@@ -15,9 +15,9 @@ def _arm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, calls: list, runner_co
     monkeypatch.setattr(procman, "action_lock_path", lambda: tmp_path / "action.lock")
     monkeypatch.setattr(watchdog.netprobe, "can_connect", lambda port: True)
     monkeypatch.setattr(watchdog.netprobe, "ingress_url", lambda env_map, compose_file: "")
-    monkeypatch.setattr(watchdog.docker, "compose_ps", lambda compose_file: "healthy")
+    monkeypatch.setattr(docker, "compose_ps", lambda compose_file, **k: "healthy")
     monkeypatch.setattr(
-        watchdog.docker, "compose", lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        docker, "compose", lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr="")
     )
     monkeypatch.setattr(profiles, "find", lambda name: tmp_path / "profile.json")
     monkeypatch.setattr(

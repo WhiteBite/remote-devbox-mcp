@@ -9,6 +9,8 @@
   "host_services": [],
   "runner_commands": [],
   "runner_port": 8796,
+  "host_access": "off",
+  "host_mcp_port": 8801,
   "allowed_ports": [],
   "port_ranges": [],
   "port_deny": [],

@@ -16,7 +16,19 @@ import time
 import webbrowser
 from collections.abc import Callable
 
-from rdm import docker, envfile, freeze, hostos, netprobe, ports, procman, profiles, render, tokens, tunnels
+from rdm import (
+    envfile,
+    freeze,
+    hostos,
+    netprobe,
+    ports,
+    procman,
+    profiles,
+    render,
+    runtime,
+    tokens,
+    tunnels,
+)
 from rdm.ui import auth
 
 HOME_DIR = freeze.app_dir()
@@ -59,15 +71,15 @@ def _issued_url(env_map: dict[str, str]) -> str:
     return netprobe.issued_url(env_map, COMPOSE_FILE)
 
 
+def _backend(env_map: dict[str, str]) -> runtime.DockerBackend | runtime.HostBackend | runtime.WslBackend:
+    return runtime.backend_for(env_map, COMPOSE_FILE)
+
+
 def _preview_url(env_map: dict[str, str]) -> str:
     public = env_map.get("PUBLIC_PREVIEW_URL")
     if public:
         return public
-    try:
-        logs = docker.compose("logs", "--tail", "200", "cloudflared-preview", compose_file=COMPOSE_FILE).stdout
-    except OSError:
-        return ""
-    return tunnels.from_logs(logs)
+    return tunnels.from_logs(_backend(env_map).logs("cloudflared-preview"))
 
 
 def _runner_port(env_map: dict[str, str]) -> int | None:
@@ -130,6 +142,11 @@ def _script_json(script: profiles.Script) -> dict[str, object]:
 
 
 def _with_runner(profile: profiles.Profile, name: str) -> profiles.Profile:
+    if profile.host_access != "off":
+        os.environ["HOSTMCP_TIER"] = profile.host_access
+        profile = ports.with_hostmcp_service(profile)
+    else:
+        os.environ.pop("HOSTMCP_TIER", None)
     if not profile.runner_commands:
         os.environ.pop("RUNNER_CONFIG", None)
         return profile
@@ -175,20 +192,19 @@ def _start_relay(env_map: dict[str, str]) -> int:
     mode = env_map.get("INGRESS_MODE", "").strip().lower()
     if mode == "manual":
         return 0
+    backend = _backend(env_map)
     if mode == "auto":
-        result = docker.compose("--profile", "relay", "up", "-d", "relay", compose_file=COMPOSE_FILE)
-        if result.returncode != 0:
+        if backend.tunnel_up("relay") != 0:
             print("auto: relay не поднялся, ingress останется на PUBLIC_URL", file=sys.stderr)
         return 0
     if mode == "relay":
-        result = docker.compose("--profile", "relay", "up", "-d", "relay", compose_file=COMPOSE_FILE)
+        rc = backend.tunnel_up("relay")
         # именованный туннель поднимаем параллельно: PUBLIC_URL — браузерный
         # вход без localtunnel-заглушки, лок.lt остаётся MCP-входом
         if (env_map.get("PUBLIC_URL") or "").strip() and (env_map.get("TUNNEL_TAIL") or "").strip():
-            docker.compose("--profile", "cloudflare", "up", "-d", "cloudflared-ingress", compose_file=COMPOSE_FILE)
-    else:
-        result = docker.compose("--profile", "cloudflare", "up", "-d", "cloudflared-ingress", compose_file=COMPOSE_FILE)
-    return result.returncode
+            backend.tunnel_up("cloudflared-ingress")
+        return rc
+    return backend.tunnel_up("cloudflared-ingress")
 
 
 def _ingress_candidates(env_map: dict[str, str]) -> list[str]:
@@ -230,7 +246,7 @@ def _await_ingress_url(env_map: dict[str, str], timeout: float = 60.0) -> None:
 
 
 def _write_manifest(profile: profiles.Profile, name: str, env_map: dict[str, str]) -> None:
-    manifest_profile = ports.with_runner_service(profile)
+    manifest_profile = ports.with_hostmcp_service(ports.with_runner_service(profile))
     LOG_ROOT.mkdir(parents=True, exist_ok=True)
     MANIFEST_PATH.write_text(
         json.dumps(
@@ -261,61 +277,19 @@ def _refresh_manifest_from_env() -> None:
     _write_manifest(profile, name, env_map)
 
 
-def _emit_agent_artifacts(profile: profiles.Profile, name: str, allowed: str) -> bool:
-    if profile.toolchain:
-        result = docker.run(
-            "run", "--rm", "-i", "-v", "rdm-tools:/opt/tools", "alpine", "sh", "-c",
-            f"mkdir -p /opt/tools/refs && cat > /opt/tools/refs/{name}.list",
-            input=profile.toolchain + "\n",
-        )
-        if result.returncode != 0:
-            print(f"refs тулчейнов не записаны (rc={result.returncode}): {result.stderr.strip()}", file=sys.stderr)
-            return False
+def _emit_agent_artifacts(profile: profiles.Profile, name: str, allowed: str, env_map: dict[str, str]) -> bool:
     agents = render.render_agents_md(
         profile, name, profile.toolchain, profile.mode, allowed, profiles.available()
     )
-    result = docker.run(
-        "run", "--rm", "-i", "-v", "rdm-agent:/agent", "alpine", "sh", "-c", "cat > /agent/AGENTS.md",
-        input=agents,
-    )
-    if result.returncode != 0:
-        print(f"/agent/AGENTS.md не записан (rc={result.returncode}): {result.stderr.strip()}", file=sys.stderr)
-        return False
-    workspace = profile.project_dir.replace("\\", "/")
-    result = docker.run(
-        "run", "--rm", "-i", "-v", f"{workspace}:/workspace", "alpine", "sh", "-c",
-        "mkdir -p /workspace/.devbox && cat > /workspace/.devbox/AGENTS.md",
-        input=agents,
-    )
-    if result.returncode != 0:
-        print(f"/workspace/.devbox/AGENTS.md не записан (rc={result.returncode}): {result.stderr.strip()}", file=sys.stderr)
-    return True
+    return _backend(env_map).emit_artifacts(profile, name, agents)
 
 
-def _start_gitleaks(profile: profiles.Profile, name: str) -> None:
+def _start_gitleaks(profile: profiles.Profile, name: str, env_map: dict[str, str]) -> None:
     if os.environ.get("SKIP_GITLEAKS"):
         return
     LOG_ROOT.mkdir(parents=True, exist_ok=True)
-    source = profile.project_dir.replace("\\", "/")
-    config = str(HOME_DIR / "docker" / "gitleaks.toml").replace("\\", "/")
-    out = str(LOG_ROOT).replace("\\", "/")
-    argv = [
-        "docker", "run", "--rm",
-        "-v", f"{source}:/src:ro",
-        "-v", f"{config}:/cfg.toml:ro",
-        "-v", f"{out}:/out",
-        "zricethezav/gitleaks", "detect", "--source", "/src", "--no-git",
-        "--config", "/cfg.toml", "--report-format", "json",
-        "--report-path", f"/out/gitleaks-{name}.json", "--exit-code", "0",
-    ]
-    try:
-        hostos.spawn(
-            argv,
-            stdout_path=LOG_ROOT / f"gitleaks-{name}.out",
-            stderr_path=LOG_ROOT / f"gitleaks-{name}.err",
-        )
-    except OSError:
-        pass
+    config = HOME_DIR / "docker" / "gitleaks.toml"
+    _backend(env_map).gitleaks(profile, name, LOG_ROOT, config)
 
 
 @_single_flight
@@ -385,13 +359,12 @@ def apply_use(name: str, with_watchdog: bool = True) -> int:
         return 1
     _await_ingress_url(env_map)
     _write_manifest(base_profile, name, env.as_map())
-    up = docker.compose("up", "-d", "--force-recreate", "toolbox", compose_file=COMPOSE_FILE)
-    if up.returncode != 0:
-        print(f"docker compose up не удался (rc={up.returncode}): {up.stderr.strip()}", file=sys.stderr)
+    if _backend(env_map).toolbox_up(recreate=True) != 0:
+        print("toolbox не поднялся — смотри логи бэкенда", file=sys.stderr)
         return 1
-    if not _emit_agent_artifacts(profile, name, allowed_text):
+    if not _emit_agent_artifacts(profile, name, allowed_text, env_map):
         return 1
-    _start_gitleaks(profile, name)
+    _start_gitleaks(profile, name, env_map)
     _cleanup_logs()
     # любой путь, поднимающий стек, обязан вернуть и надзирателя: без watchdog
     # мёртвые ingress/relay висят незамеченными до следующего ручного doctor
@@ -403,9 +376,8 @@ def apply_use(name: str, with_watchdog: bool = True) -> int:
 
 
 def _status() -> int:
-    result = docker.compose("ps", "--format", "{{.Name}} {{.Status}}", compose_file=COMPOSE_FILE)
-    sys.stdout.write(result.stdout)
     env_map = envfile.EnvFile.load(ENV_FILE).as_map()
+    sys.stdout.write(_backend(env_map).status())
     active = env_map.get("ACTIVE_PROFILE", "")
     print(f"active profile: {active}")
     pids = hostos.tempdir() / "rdm-host" / f"{active}-pids.txt"
@@ -469,27 +441,26 @@ def _start(name: str | None, with_preview: bool, with_watchdog: bool = True) -> 
             return rc
         applied = True
     else:
-        active = envfile.EnvFile.load(ENV_FILE).get("ACTIVE_PROFILE")
+        env_map = envfile.EnvFile.load(ENV_FILE).as_map()
+        active = env_map.get("ACTIVE_PROFILE", "")
         if active:
             rc = apply_use(active, with_watchdog)
             if rc:
                 return rc
             applied = True
         else:
-            up = docker.compose("up", "-d", compose_file=COMPOSE_FILE)
-            if up.returncode != 0:
-                print(f"docker compose up не удался (rc={up.returncode}): {up.stderr.strip()}", file=sys.stderr)
+            if _backend(env_map).stack_up() != 0:
+                print("стек не поднялся — смотри логи бэкенда", file=sys.stderr)
                 return 1
-            env_map = envfile.EnvFile.load(ENV_FILE).as_map()
             procman.stop_ingress()
             procman.start_ingress(_ingress_env(env_map), HOME_DIR)
     env_map = envfile.EnvFile.load(ENV_FILE).as_map()
     if _start_relay(env_map) != 0:
-        print("docker compose up (ingress) не удался", file=sys.stderr)
+        print("ingress-туннель не поднялся", file=sys.stderr)
         return 1
     _await_ingress_url(env_map)
     if not env_map.get("PUBLIC_PREVIEW_URL") and with_preview:
-        docker.compose("--profile", "preview", "up", "-d", compose_file=COMPOSE_FILE)
+        _backend(env_map).tunnel_up("cloudflared-preview")
     _refresh_manifest_from_env()
     print()
     print("=== Скопируй агенту (arena.ai и любой агентский сайт) ===")
@@ -515,9 +486,8 @@ def _preview(origin: str | None) -> int:
     if not env_map.get("PREVIEW_ORIGIN"):
         print("укажи origin: devbox.py preview http://host.docker.internal:<port>", file=sys.stderr)
         return 1
-    up = docker.compose("--profile", "preview", "up", "-d", "--force-recreate", "cloudflared-preview", compose_file=COMPOSE_FILE)
-    if up.returncode != 0:
-        print(f"preview-туннель не поднялся (rc={up.returncode}): {up.stderr.strip()}", file=sys.stderr)
+    if _backend(env_map).tunnel_up("cloudflared-preview", recreate=True) != 0:
+        print("preview-туннель не поднялся — смотри логи бэкенда", file=sys.stderr)
         return 1
     url = _preview_url(env_map)
     print(f"PREVIEW={url}" if url else "preview поднимается; повтори `devbox.py preview` через пару секунд")
@@ -586,11 +556,10 @@ def _issue_tokens() -> int:
     env = envfile.EnvFile.load(ENV_FILE)
     tokens.rotate_tokens(env)
     env.write(ENV_FILE)
-    up = docker.compose("up", "-d", "--force-recreate", "toolbox", compose_file=COMPOSE_FILE)
-    if up.returncode != 0:
-        print(f"docker compose up не удался (rc={up.returncode}): {up.stderr.strip()}", file=sys.stderr)
-        return 1
     env_map = env.as_map()
+    if _backend(env_map).toolbox_up(recreate=True) != 0:
+        print("toolbox не поднялся после ротации токенов", file=sys.stderr)
+        return 1
     active = env_map.get("ACTIVE_PROFILE")
     if active:
         profile_path = profiles.find(active)
@@ -705,7 +674,7 @@ def _stop_host_side() -> None:
     procman.stop_gateway()
     procman.stop_ingress()
     procman.stop_watchdog()
-    docker.compose("stop", "cloudflared-ingress", "cloudflared-preview", "relay", compose_file=COMPOSE_FILE)
+    _backend(envfile.EnvFile.load(ENV_FILE).as_map()).tunnels_stop()
 
 
 def _cleanup_logs() -> None:
@@ -730,17 +699,16 @@ def _down() -> int:
 @_single_flight
 def _full_down() -> int:
     _stop_host_side()
-    result = docker.compose("--profile", "preview", "--profile", "cloudflare", "--profile", "relay", "down", compose_file=COMPOSE_FILE)
-    if result.returncode != 0:
-        print(f"docker compose down не удался (rc={result.returncode}): {result.stderr.strip()}", file=sys.stderr)
+    if _backend(envfile.EnvFile.load(ENV_FILE).as_map()).stack_down() != 0:
+        print("стек не снялся — смотри логи бэкенда", file=sys.stderr)
         return 1
-    print("стек снят: docker compose down (включая профиль preview)")
+    print("стек снят (toolbox + туннели)")
     return 0
 
 
 def _health() -> int:
     env_map = envfile.EnvFile.load(ENV_FILE).as_map()
-    if "healthy" not in docker.compose_ps(COMPOSE_FILE):
+    if not _backend(env_map).toolbox_healthy():
         return 1
     url = _issued_url(env_map)
     if not url:
@@ -826,9 +794,18 @@ def _verify_audit(path: str | None) -> int:
 
 
 def _clean_tools() -> int:
-    from rdm import clean_tools
+    from rdm import clean_tools, docker
 
-    return clean_tools.clean_tools()
+    env_map = envfile.EnvFile.load(ENV_FILE).as_map()
+    if runtime.resolve(env_map) in ("docker", "podman"):
+        exe = runtime.resolve(env_map)
+        return clean_tools.clean_tools(runner=functools.partial(docker.run, exe=exe))
+    removed = clean_tools.clean_volume(runtime.host_root() / "tools")
+    for spec in removed:
+        print(f"удалён {spec}")
+    if not removed:
+        print("unreferenced тулчейнов нет")
+    return 0
 
 
 def _embedded(argv: list[str]) -> int:
@@ -850,6 +827,12 @@ def _embedded(argv: list[str]) -> int:
 
         gateway_main()
         return 0
+    if argv[0] == "hostmcp":
+        sys.argv = ["rdm.hostmcp", *argv[1:]]
+        from rdm.hostmcp.__main__ import main as hostmcp_main
+
+        hostmcp_main()
+        return 0
     from rdm.runner.__main__ import main as runner_main
 
     runner_main()
@@ -865,7 +848,7 @@ def main(argv: list[str] | None = None) -> int:
             pass
     argv = sys.argv[1:] if argv is None else list(argv)
     # скрытые подкоманды: spawn_entry запускает proxy/runner/ui/gateway через этот же CLI
-    if argv and argv[0] in ("proxy", "runner", "ui", "gateway"):
+    if argv and argv[0] in ("proxy", "runner", "ui", "gateway", "hostmcp"):
         return _embedded(argv)
     parser = argparse.ArgumentParser(prog="devbox")
     sub = parser.add_subparsers(dest="command")

@@ -10,7 +10,7 @@ import socket
 import urllib.error
 import urllib.request
 
-from rdm import docker, tunnels
+from rdm import runtime, tunnels
 
 
 def probe_http(url: str, token: str | None, timeout: float = 10.0) -> int:
@@ -33,19 +33,12 @@ def can_connect(port: int, timeout: float = 1.0) -> bool:
         return False
 
 
-def _relay_url(kwargs: dict[str, str], env_map: dict[str, str]) -> str:
-    try:
-        logs = docker.compose("logs", "--tail", "200", "relay", **kwargs).stdout
-    except OSError:
-        logs = ""
-    published = tunnels.from_relay_logs(logs)
-    if published:
-        return published
-    try:
-        direct = docker.run("logs", "--tail", "200", "rdm-relay").stdout
-    except OSError:
-        direct = ""
-    published = tunnels.from_relay_logs(direct)
+def _backend(env_map: dict[str, str], compose_file: str | None):
+    return runtime.backend_for(env_map, compose_file)
+
+
+def _relay_url(env_map: dict[str, str], compose_file: str | None) -> str:
+    published = tunnels.from_relay_logs(_backend(env_map, compose_file).logs("relay"))
     if published:
         return published
     return (env_map.get("RELAY_URL") or "").strip()
@@ -81,32 +74,21 @@ def issued_url(env_map: dict[str, str], compose_file: str | None = None) -> str:
 
 
 def ingress_url(env_map: dict[str, str], compose_file: str | None = None) -> str:
-    kwargs = {"compose_file": compose_file} if compose_file else {}
     mode = (env_map.get("INGRESS_MODE") or "").strip().lower()
     if mode == "relay":
-        return _relay_url(kwargs, env_map)
+        return _relay_url(env_map, compose_file)
     if mode == "manual":
         return (env_map.get("PUBLIC_URL") or "").strip()
     if mode == "auto":
-        relay = _relay_url(kwargs, env_map)
+        relay = _relay_url(env_map, compose_file)
         if relay:
             return relay
         return (env_map.get("PUBLIC_URL") or "").strip()
     public = env_map.get("PUBLIC_URL")
     if public:
         return public
-    public = env_map.get("PUBLIC_URL")
-    if public:
-        return public
-    try:
-        logs = docker.compose("logs", "--tail", "200", "cloudflared-ingress", **kwargs).stdout
-    except OSError:
-        return ""
-    published = tunnels.from_logs(logs)
+    backend = _backend(env_map, compose_file)
+    published = tunnels.from_logs(backend.logs("cloudflared-ingress"))
     if published:
         return published
-    try:
-        relay_logs = docker.compose("logs", "--tail", "200", "relay", **kwargs).stdout
-    except OSError:
-        return ""
-    return tunnels.from_relay_logs(relay_logs)
+    return tunnels.from_relay_logs(backend.logs("relay"))

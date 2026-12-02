@@ -44,6 +44,8 @@ def test_entries_cover_every_registered_key() -> None:
         "EGRESS_CONTAINER",
         "VLESS_SUB_URL",
         "JOB_TIMEOUT_SECONDS",
+        "RUNTIME",
+        "WSL_DISTRO",
         "OPENCODE_MCP_PERMISSIONS",
         "TUNNEL_TAIL",
         "MCP_BEARER_TOKEN",
@@ -90,6 +92,17 @@ def test_apply_patch_job_timeout_bounds() -> None:
     _, at_max, restart = envschema.apply_patch(ENV, {"JOB_TIMEOUT_SECONDS": "3600"})
     assert at_max == []
     assert restart == ["stack"]
+
+
+def test_apply_patch_runtime_enum_and_restart() -> None:
+    _, errors, restart = envschema.apply_patch(ENV, {"RUNTIME": "host"})
+    assert errors == []
+    assert restart == ["stack"]
+    _, errors, restart = envschema.apply_patch(ENV, {"RUNTIME": "podman"})
+    assert errors == []
+    assert restart == ["stack"]
+    _, errors, _ = envschema.apply_patch(ENV, {"RUNTIME": "bogus"})
+    assert errors == ["RUNTIME: expected one of: '', 'auto', 'docker', 'podman', 'wsl', 'host'"]
 
 
 def test_apply_patch_rejects_readonly_and_unknown_keys() -> None:

@@ -363,6 +363,45 @@ ingress-proxy на выходе. Адрес случайный на каждый
 `devbox.py url`. Проверено на линии, где Cloudflare-туннель не держится:
 manifest 200 и MCP-рукопожатие 200 через relay.
 
+Обратная ситуация — именованный туннель (`PUBLIC_URL`) жив, а localtunnel
+флапает (lt теряет субдомен/сессию, `RELAY_URL` и manifest уезжают на мёртвый
+адрес): `INGRESS_MODE=manual` в `.env` — INGRESS сразу становится `PUBLIC_URL`,
+relay не поднимается и watchdog его не трогает; стоящий контейнер гасится
+`docker compose --profile relay stop relay`. lt остаётся планом Б для линий
+без рабочего Cloudflare.
+
+**Чем поднимать toolbox — `RUNTIME` в `.env`** (пусто/docker — умолчание):
+- `docker` — контейнерный стек: изоляция в `/workspace`, deny-mounts,
+  egress-обёртка туннелей. Единственный режим с полной моделью безопасности.
+- `podman` — тот же compose-стек через `podman` CLI (rootless; Docker Desktop
+  не нужен). Experimental — на дев-машине e2e не прогнан.
+- `wsl` — мост внутри WSL2-дистрибутива (`WSL_DISTRO` или первый
+  не-docker-desktop): Docker Desktop не нужен, bash-тул и тулчейны остаются
+  настоящим Linux, localhostForwarding отдаёт :8787 на Windows. Experimental.
+- `host` — мост процессом на хосте (нужны node/npm/git на PATH; bun приезжает
+  бандлом в npm-зависимости `@oven/bun-*`; `~/.devbox/bridge` собирается из
+  пин-коммита при первом `use`, шаг install также прогревает bun-transpile
+  кэш — без него upstream-таймаут воркера в 30s убивал бы первый старт).
+  Туннели — `cloudflared`/`lt` процессами через procman. Windows e2e
+  подтверждён: initialize/tools/list/bash-job работают. **Degraded**:
+  файловые тулы моста всё ещё заперты в `OPENCODE_MCP_ROOT`, но `bash`
+  исполняется от твоего юзера — нет deny-mounts, видны `.env`, соседние репы,
+  все loopback-порты. Только для доверенных агентов/сессий.
+  Windows-специфика (подтверждено e2e-разведкой): `bash`-тула выполняет
+  **PowerShell** (pwsh), а не POSIX-bash — `ls -1`, `export`, `&&`-цепочки
+  POSIX-стиля ломаются; для русского текста нужен
+  `[Console]::OutputEncoding=[Text.Encoding]::UTF8`. `USERPROFILE` воркера
+  подменён на `~/.devbox/state/home` — `~/.ssh`/`~/.aws` по тильде не видны,
+  но по абсолютному пути читаемы. Внимание: членство юзера в `docker-users`
+  даёт агенту `docker run -v C:\…` — фактический эскалейт до SYSTEM.
+- `auto` — лесенка docker → podman → wsl → host по факту доступности
+  (`docker info` → `podman info` → `wsl -l -q` → host). Смена — restart="stack":
+  перезапуски `devbox.py use <имя>` пересоздадут поверхность в новом рантайме.
+
+deny_mounts работают в любом рантайме: в docker это маунты /dev/null+tmpfs, в
+host/wsl — permission-glob'ы в `OPENCODE_MCP_PERMISSIONS` (файловые тулы
+откажут в read/write/edit/glob/grep по запрещённым путям).
+
 **План Б — альтернативный туннель** (если подписки нет и VLESS не вариант).
 Порты проброшены на `127.0.0.1` (8787 — MCP, 8788 — preview):
 

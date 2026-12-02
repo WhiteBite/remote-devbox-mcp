@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from rdm import hostos, procman, watchdog
+from rdm import docker, hostos, procman, watchdog
 
 _SLEEP_60 = "import time; time.sleep(60)"
 
@@ -27,8 +27,8 @@ def _wire(monkeypatch, tmp_path, dead=False, ingress_up=True, ps="rdm-toolbox he
     monkeypatch.setattr(watchdog.procman, "stop_ingress", lambda: None)
     monkeypatch.setattr(watchdog.procman, "start_ingress", lambda env_map, host_dir: calls["ingress_start"].append(env_map) or 4242)
     monkeypatch.setattr(watchdog.procman, "host_services_dead", lambda active: dead)
-    monkeypatch.setattr(watchdog.docker, "compose", lambda *a, **k: calls["compose"].append(a) or subprocess.CompletedProcess(["docker"], 0, stdout="", stderr=""))
-    monkeypatch.setattr(watchdog.docker, "compose_ps", lambda *a, **k: ps)
+    monkeypatch.setattr(docker, "compose", lambda *a, **k: calls["compose"].append(a) or subprocess.CompletedProcess(["docker"], 0, stdout="", stderr=""))
+    monkeypatch.setattr(docker, "compose_ps", lambda *a, **k: ps)
     monkeypatch.setattr(watchdog.procman, "restart_host_services", lambda *a, **k: calls["restart"].append(a) or [])
     calls["owned"] = {}
     monkeypatch.setattr(
@@ -110,6 +110,45 @@ def test_watchdog_tunnel_recreate_cooldown(monkeypatch, tmp_path):
     watchdog.run(env, iterations=8, prober=lambda url, token, timeout=10.0: 0)
     recreates = [c for c in calls["compose"] if "--force-recreate" in c]
     assert len(recreates) == 1
+
+
+def test_watchdog_adopts_relay_url_drift_instead_of_recreate(monkeypatch, tmp_path):
+    # RELAY_URL протух (lt переехал на другой субдомен), живой туннель в логах —
+    # adopt вместо force-recreate: recreate убивал рабочий вход
+    calls = _wire(monkeypatch, tmp_path)
+    monkeypatch.setattr("rdm.cli.ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(
+        watchdog.netprobe, "ingress_url", lambda env_map, compose_file=None: "https://live-zz9.loca.lt"
+    )
+    env = {
+        **_env(),
+        "INGRESS_MODE": "relay",
+        "RELAY_URL": "https://dead-aa1.loca.lt",
+    }
+
+    def prober(url, token, timeout=10.0):
+        return 200 if "live-zz9" in url else 503
+
+    watchdog.run(env, iterations=5, prober=prober)
+    assert [c for c in calls["compose"] if "--force-recreate" in c] == []
+    assert env["RELAY_URL"] == "https://live-zz9.loca.lt"
+    assert "RELAY_URL=https://live-zz9.loca.lt" in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
+def test_watchdog_recreates_relay_when_no_live_url(monkeypatch, tmp_path):
+    # никакого живого URL нет (lt лежит) — recreate как раньше
+    calls = _wire(monkeypatch, tmp_path)
+    monkeypatch.setattr("rdm.cli.ENV_FILE", tmp_path / ".env")
+    env = {
+        **_env(),
+        "INGRESS_MODE": "relay",
+        "RELAY_URL": "https://dead-aa1.loca.lt",
+    }
+    monkeypatch.setattr(watchdog.netprobe, "ingress_url", lambda env_map, compose_file=None: "")
+    watchdog.run(env, iterations=5, prober=lambda url, token, timeout=10.0: 503)
+    recreates = [c for c in calls["compose"] if "--force-recreate" in c]
+    assert len(recreates) == 1
+    assert "relay" in recreates[0]
 
 
 def test_watchdog_restarts_dead_host_service(monkeypatch, tmp_path):

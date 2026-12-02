@@ -6,7 +6,7 @@ import json
 import pathlib
 import secrets
 
-from rdm import docker, hostos, netprobe, ports, procman, profiles
+from rdm import docker, hostos, netprobe, ports, procman, profiles, runtime
 from rdm.events import sink
 from rdm.freeze import app_dir
 
@@ -228,7 +228,23 @@ def run(env_map: dict[str, str], compose_file: str | None = None, prober=None) -
     compose_file = compose_file or _DEFAULT_COMPOSE
     probe = prober or netprobe.probe_http
     report = _Report()
-    report.check("docker engine", docker.run("info").returncode == 0, "Docker Desktop не запущен")
+    backend = runtime.backend_for(env_map, compose_file)
+    runtime_name = backend.name
+    if runtime_name == "docker":
+        report.check("docker engine", docker.run("info").returncode == 0, "Docker Desktop не запущен")
+    elif runtime_name == "podman":
+        report.check("podman engine", runtime.podman_available(), "podman machine старт/установка")
+    elif runtime_name == "wsl":
+        distros = runtime.wsl_distros()
+        report.check("wsl distro", bool(distros), "нет пользовательского WSL2-дистрибутива (wsl --install)")
+    else:
+        tools = runtime.host_tools()
+        report.check(
+            "host tools (node/npm/git)",
+            all(tools[name] for name in ("node", "npm", "git")),
+            "host runtime: поставь node 22+, npm и git — они нужны мосту вне контейнера",
+        )
+        print("[WARN] host runtime: без контейнерной изоляции — deny-mounts и sandbox не действуют")
     report.check("psutil", hostos.psutil is not None, "python -m pip install psutil")
     keys = ("MCP_BEARER_TOKEN", "MCP_PUBLIC_TOKEN", "INGRESS_TOKEN", "PROJECT_DIR")
     report.check(".env keys", all(env_map.get(key) for key in keys), "заполни токены и PROJECT_DIR в home/.env")
@@ -245,15 +261,21 @@ def run(env_map: dict[str, str], compose_file: str | None = None, prober=None) -
         profile = profiles.load(profile_path)
         problems = [p for p in profiles.validate(profile) if not p.startswith("WARN")]
         report.check("profile validation", not problems, "; ".join(problems))
-    report.check("override yml", (_HOME / "docker-compose.override.yml").exists(), "devbox.py use <имя>")
-    toolbox = docker.compose("ps", "toolbox", "--format", "{{.Status}}", compose_file=compose_file).stdout
-    report.check("toolbox healthy", "healthy" in toolbox, "docker compose up -d toolbox")
-    if env_map.get("INGRESS_MODE", "").strip().lower() == "relay":
-        relay = docker.compose("ps", "relay", "--format", "{{.Status}}", compose_file=compose_file).stdout
+    if runtime_name in ("docker", "podman"):
+        report.check("override yml", (_HOME / "docker-compose.override.yml").exists(), "devbox.py use <имя>")
+    report.check(
+        f"toolbox healthy ({runtime_name})",
+        backend.toolbox_healthy(),
+        "devbox.py start / docker compose up -d toolbox",
+    )
+    if runtime_name not in ("docker", "podman"):
+        print(f"[SKIP] relay/egress: compose-проверки не применимы к runtime={runtime_name}")
+    elif env_map.get("INGRESS_MODE", "").strip().lower() == "relay":
+        relay = docker.compose("ps", "relay", "--format", "{{.Status}}", compose_file=compose_file, exe=backend.exe).stdout
         report.check("relay up", "Up" in relay, "docker compose --profile relay up -d relay")
     else:
         egress_service = "vpn" if env_map.get("EGRESS_CONTAINER") == "rdm-vpn" else "egress"
-        egress = docker.compose("ps", egress_service, "--format", "{{.Status}}", compose_file=compose_file).stdout
+        egress = docker.compose("ps", egress_service, "--format", "{{.Status}}", compose_file=compose_file, exe=backend.exe).stdout
         report.check(f"egress {egress_service} healthy", "healthy" in egress, f"docker compose logs {egress_service}")
     ingress_entry = _first_entry(hostos.tempdir() / "rdm-ingress" / "pids.txt")
     report.check(
