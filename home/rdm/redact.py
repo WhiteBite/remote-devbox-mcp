@@ -1,16 +1,27 @@
 """Маскировка секретов в аудит-логе: единый примитив для argv и произвольного текста.
 
-SECRETISH ловит два класса. Присваивания секретоподобных имён
-(token|key|secret|password|passwd|bearer, затем = или :) — срабатывают в любом
-месте текста. Голый сгенерированный hex-токен (32+ hex-символов) — только если
-вся строка им является: якоря ^...$ без re.MULTILINE не маскируют hex-подстроки
-внутри обычного текста, иначе маска съедала бы длинные слова-аргументы.
+SECRETISH ловит три класса. Присваивания секретоподобных имён
+(token|key|secret|password|passwd|bearer, затем = или :) — в том числе JSON-форму
+"token":"value" с кавычками вокруг ключа/значения. Характерные machine-token
+shape'ы GitHub/AWS/Slack маскируются в любом месте текста. Голый сгенерированный
+hex-токен (32+ hex-символов) — только если вся строка им является: якоря ^...$
+без re.MULTILINE не маскируют hex-подстроки внутри обычного текста, иначе маска
+съедала бы длинные слова-аргументы.
 """
 
 import re
 
-SECRETISH = re.compile(
-    r"(token|key|secret|password|passwd|bearer)\s*[=:]\s*\S+|^[A-Fa-f0-9]{32,}$", re.I)
+_ASSIGNMENT = (
+    r"(?:token|key|secret|password|passwd|bearer)[\"']?\s*[=:]\s*"
+    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}]+)"
+)
+_TOKEN_SHAPES = (
+    r"ghp_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+)
+SECRETISH = re.compile(rf"{_ASSIGNMENT}|{_TOKEN_SHAPES}|^[A-Fa-f0-9]{{32,}}$", re.I)
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}")
 
 

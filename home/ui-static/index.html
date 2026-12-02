@@ -138,6 +138,14 @@
         <div class="tile-sub">auto-restart supervisor</div>
       </div>
     </article>
+
+    <article class="tile tile--host-access">
+      <div class="tile-head"><svg aria-hidden="true"><use href="#i-terminal"/></svg><span class="label">host access</span></div>
+      <div class="tile-body">
+        <span class="tier-badge off" id="host-access-badge">&hellip;</span>
+        <div class="tile-sub" id="host-access-sub">machine diag/admin surface</div>
+      </div>
+    </article>
   </section>
 
   <section class="control" aria-label="Control surface">
@@ -245,6 +253,7 @@
               <button class="seg-btn" data-source="ingress" aria-pressed="false">ingress</button>
               <button class="seg-btn" data-source="watchdog" aria-pressed="false">watchdog</button>
               <button class="seg-btn" data-source="runner" aria-pressed="false">runner</button>
+              <button class="seg-btn" data-source="hostmcp" aria-pressed="false">hostmcp</button>
             </div>
             <label class="filter-wrap">
               <svg aria-hidden="true"><use href="#i-search"/></svg>

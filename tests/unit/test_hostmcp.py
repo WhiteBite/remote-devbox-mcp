@@ -77,8 +77,12 @@ def test_package_install_rejects_bad_id():
 
 def test_clean_temp_default_is_dry_run():
     server = make_server("admin")
-    out = _call(server, "host_clean_temp", {"older_than_days": "9999", "dry_run": "true"})
+    out = _call(server, "host_clean_temp", {"older_than_days": "0", "dry_run": "true"})
     assert "dry_run" in out and "true" in out.lower()
+    # нижняя граница — 1 день; dry-run отчитывается files_matched, а не files_deleted
+    assert '"older_than_days": 1' in out
+    assert "files_matched" in out
+    assert "files_deleted" not in out
 
 
 def test_profile_validation_rejects_bad_tier():
@@ -126,3 +130,104 @@ def test_diag_manifest_hides_admin_tools():
     manifest = render.build_manifest(ports.with_hostmcp_service(profile), "t", "https://x", "standard")
     assert "host_package_install" not in manifest["host_access"]["tools"]
     assert "host_net_test" in manifest["host_access"]["tools"]
+
+
+def test_decode_trims_incomplete_utf8_tail():
+    """Обрезка по лимиту посередине '€' (3 байта) — не весь файл в cp866."""
+    from rdm.hostmcp.__main__ import _decode
+
+    payload = "€" * 100
+    raw = payload.encode("utf-8")[:-1]  # хвост последнего символа отрезан
+    decoded = _decode(raw)
+    assert decoded == "€" * 99
+    # обрезка после первого байта последовательности
+    raw2 = payload.encode("utf-8")[:-2]
+    assert _decode(raw2) == "€" * 99
+
+
+def test_decode_utf16_variants():
+    from rdm.hostmcp.__main__ import _decode
+
+    bom_text = "привет мир"
+    assert _decode(bom_text.encode("utf-16")) == bom_text
+    # UTF-16LE без BOM — детект по плотным NUL
+    le = "hello world test".encode("utf-16-le")
+    assert _decode(le) == "hello world test"
+
+
+def test_decode_cp866_still_works():
+    from rdm.hostmcp.__main__ import _decode
+
+    # cp866-вывод консольной утилиты: байты невалидны в utf-8 в середине данных
+    raw = "output: привет".encode("cp866")
+    decoded = _decode(raw)
+    assert "привет" in decoded
+
+
+def test_run_timeout_kills_process_tree(monkeypatch):
+    """subprocess.run(timeout) убивал только прямого ребёнка — теперь kill_tree."""
+    import subprocess as sp
+
+    from rdm import hostos
+    from rdm.hostmcp import __main__ as hostmcp
+
+    killed: list[int] = []
+
+    class FakeProc:
+        pid = 4242
+        returncode = None
+        calls = 0
+
+        def communicate(self, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise sp.TimeoutExpired(cmd=["x"], timeout=timeout)
+            return (b"", b"")
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(hostmcp.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    monkeypatch.setattr(hostos, "kill_tree", lambda pid: killed.append(pid))
+    monkeypatch.setattr(hostmcp, "hostos", hostos)
+    result = hostmcp._run(["winget", "install", "x"], timeout=1)
+    assert result["exit_code"] == 124
+    assert killed == [4242]
+
+
+def test_clean_temp_reports_caps(tmp_path):
+    from rdm.hostmcp.__main__ import _SCAN_CAP, _clean_temp_tree
+
+    # малое дерево — лимиты не сработали, поля присутствуют и честны
+    old = tmp_path / "old.txt"
+    old.write_bytes(b"x" * 100)
+    import os
+
+    old_time = 1_000_000_000
+    os.utime(old, (old_time, old_time))
+    result = _clean_temp_tree(tmp_path, 1, True)
+    assert result["scan_limit_hit"] is False
+    assert result["skipped_by_cap"] == 0
+    assert result["truncated"] is False
+    assert result["bytes_total"] == 100
+    assert result["files_matched"] == 1
+
+    # лимит сработал: подменяем cap и проверяем честный репорт
+    import rdm.hostmcp.__main__ as hostmcp
+
+    monkeypatch_cap = 2
+    original = hostmcp._SCAN_CAP
+    hostmcp._SCAN_CAP = monkeypatch_cap
+    try:
+        for i in range(5):
+            f = tmp_path / f"f{i}.txt"
+            f.write_bytes(b"x")
+            os.utime(f, (old_time, old_time))
+        capped = _clean_temp_tree(tmp_path, 1, True)
+    finally:
+        hostmcp._SCAN_CAP = original
+    assert capped["scan_limit_hit"] is True
+    assert capped["truncated"] is True
+    assert capped["skipped_by_cap"] > 0
+    assert capped["files_scanned"] <= monkeypatch_cap
+    assert _SCAN_CAP == 20000

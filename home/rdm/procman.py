@@ -29,16 +29,37 @@ _RUNNER_MARKER = " runner" if getattr(sys, "frozen", False) else "runner-mcp.py"
 _HOSTMCP_MARKER = " hostmcp" if getattr(sys, "frozen", False) else "host-mcp.py"
 _CHILD_ENV_KEYS = (
     "PATH",
-    "SYSTEMROOT",
-    "COMSPEC",
-    "PATHEXT",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
     "TEMP",
     "TMP",
     "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PROGRAMDATA",
+    "ComSpec",
+    "PATHEXT",
+    "NUMBER_OF_PROCESSORS",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "HOME",
     "JAVA_HOME",
     "FLUTTER_ROOT",
 )
+
+
+def _base_child_env() -> dict[str, str]:
+    """Минимальный env ребёнка: пользовательские API-ключи не наследуются."""
+    return {key: os.environ[key] for key in _CHILD_ENV_KEYS if os.environ.get(key)}
+
+
+def _is_hostmcp_marker(marker: str) -> bool:
+    return "host-mcp.py" in marker or " hostmcp" in marker
+
+
+def _is_runner_marker(marker: str) -> bool:
+    return "runner-mcp.py" in marker or " runner" in marker
 
 
 def _pids_path(profile_name: str) -> pathlib.Path:
@@ -198,6 +219,8 @@ def restart_host_services(
     host_dir: pathlib.Path,
     public_token: str,
     proxy_argv: list[str] | None = None,
+    *,
+    hostmcp_token: str = "",
 ) -> list[str]:
     stop_host_services(profile_name)
     log_dir = _pids_path(profile_name).parent
@@ -215,7 +238,23 @@ def restart_host_services(
         bearer = svc.auth == "bearer"
         for busy_port in ([svc.port, svc.port + 1] if bearer else [svc.port]):
             _free_port(busy_port)
-        env = {**os.environ, "MCP_HTTP_PORT": str(svc.port + 1)} if bearer else None
+        env = _base_child_env()
+        if bearer:
+            env["MCP_HTTP_PORT"] = str(svc.port + 1)
+        if _is_runner_marker(marker):
+            # runner читает только подписанный cli'ем JSON-конфиг; остальное окружение ему не нужно
+            config = hostos.tempdir() / "rdm-host" / f"runner-{profile_name}.json"
+            if config.exists():
+                env["RUNNER_CONFIG"] = str(config)
+            elif os.environ.get("RUNNER_CONFIG"):
+                env["RUNNER_CONFIG"] = os.environ["RUNNER_CONFIG"]
+        if _is_hostmcp_marker(marker):
+            env["HOSTMCP_TOKEN"] = hostmcp_token
+            env["HOSTMCP_TIER"] = getattr(profile, "host_access", "off")
+            env["HOSTMCP_PROJECT_DIR"] = getattr(profile, "project_dir", "")
+            env["HOSTMCP_DENY_MOUNTS"] = ":".join(getattr(profile, "deny_mounts", ()))
+            if os.environ.get("HOSTMCP_ALLOW_ELEVATED"):
+                env["HOSTMCP_ALLOW_ELEVATED"] = os.environ["HOSTMCP_ALLOW_ELEVATED"]
         try:
             pid = hostos.spawn(
                 argv,
@@ -232,13 +271,18 @@ def restart_host_services(
         spawned.append((pid, created, marker, log_dir / f"{profile_name}-svc{svc.port}.err"))
         if bearer:
             proxy = proxy_argv if proxy_argv is not None else DEFAULT_PROXY_ARGV
-            proxy_env = {
-                **os.environ,
-                "MCP_PUBLIC_TOKEN": public_token,
-                "PROXY_PORT": str(svc.port),
-                "TARGET_PORT": str(svc.port + 1),
-                "TARGET_HOST": "127.0.0.1",
-            }
+            service_token = hostmcp_token if _is_hostmcp_marker(marker) else public_token
+            proxy_env = _base_child_env()
+            proxy_env.update(
+                {
+                    "MCP_PUBLIC_TOKEN": service_token,
+                    "PROXY_PORT": str(svc.port),
+                    "TARGET_PORT": str(svc.port + 1),
+                    "TARGET_HOST": "127.0.0.1",
+                }
+            )
+            if os.environ.get("ACCESS_LOG"):
+                proxy_env["ACCESS_LOG"] = os.environ["ACCESS_LOG"]
             try:
                 proxy_pid = hostos.spawn(
                     proxy,
@@ -266,7 +310,10 @@ def start_ingress(env_map: dict[str, str], host_dir: pathlib.Path) -> int:
     _free_port(INGRESS_PORT)
     target_dir = hostos.tempdir() / "rdm-ingress"
     target_dir.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, **env_map}
+    env = _base_child_env()
+    env.update(env_map)
+    if os.environ.get("ACCESS_LOG"):
+        env["ACCESS_LOG"] = os.environ["ACCESS_LOG"]
     if not env.get("PROXY_PORT"):
         env["PROXY_PORT"] = str(INGRESS_PORT)
     pid = hostos.spawn(
@@ -360,9 +407,10 @@ def start_gateway(profile: Profile, gateway_token: str, host_dir: pathlib.Path) 
     _free_port(gateway_port + 1)
     state_dir = gateway_pids_path().parent
     state_dir.mkdir(parents=True, exist_ok=True)
-    child_env = {key: os.environ[key] for key in _CHILD_ENV_KEYS if os.environ.get(key)}
+    child_env = _base_child_env()
     child_env["MCP_HTTP_PORT"] = str(gateway_port + 1)
     child_env["GATEWAY_PORT"] = str(gateway_port)
+    child_env["GATEWAY_TOKEN"] = gateway_token
     pid = hostos.spawn(
         GATEWAY_ARGV,
         cwd=host_dir,
@@ -370,13 +418,17 @@ def start_gateway(profile: Profile, gateway_token: str, host_dir: pathlib.Path) 
         stderr_path=state_dir / "gateway.err",
         env=child_env,
     )
-    proxy_env = {
-        **os.environ,
-        "MCP_PUBLIC_TOKEN": gateway_token,
-        "PROXY_PORT": str(gateway_port),
-        "TARGET_PORT": str(gateway_port + 1),
-        "TARGET_HOST": "127.0.0.1",
-    }
+    proxy_env = _base_child_env()
+    proxy_env.update(
+        {
+            "MCP_PUBLIC_TOKEN": gateway_token,
+            "PROXY_PORT": str(gateway_port),
+            "TARGET_PORT": str(gateway_port + 1),
+            "TARGET_HOST": "127.0.0.1",
+        }
+    )
+    if os.environ.get("ACCESS_LOG"):
+        proxy_env["ACCESS_LOG"] = os.environ["ACCESS_LOG"]
     proxy_pid = hostos.spawn(
         DEFAULT_PROXY_ARGV,
         cwd=host_dir,

@@ -54,6 +54,8 @@ def chat_block(
     runner_port: int | None = None,
     self_authed_ports: tuple[int, ...] = (),
     gateway_port: int | None = None,
+    hostmcp_port: int | None = None,
+    hostmcp_tier: str = "",
 ) -> str:
     def show(token: str) -> str:
         return token if full else mask(token)
@@ -92,6 +94,16 @@ def chat_block(
     if gateway_port:
         gateway = show(env_map.get("GATEWAY_TOKEN", ""))
         lines.append(f"GATEWAY_TOKEN={gateway}  # /p/{gateway_port}/mcp — MCP хозяина: твои серверы через шлюз")
+    if hostmcp_port and ingress_url:
+        tier = hostmcp_tier or "diag"
+        lines.append(
+            f"HOST_MCP_URL={ingress_url}/p/{hostmcp_port}/mcp  # реальный ПК оператора, tier={tier}"
+        )
+        hostmcp = env_map.get("HOSTMCP_TOKEN", "")
+        shown = show(hostmcp) if hostmcp else "(не сгенерирован — запусти issue-tokens)"
+        lines.append(
+            f"HOSTMCP_TOKEN={shown}  # Bearer для HOST_MCP_URL: host_* диагностика/админ ПК, НЕ контейнер"
+        )
     if ingress_url:
         lines.append(f"Реестр эндпоинтов: GET {ingress_url}/p/9000/manifest.json (Bearer INGRESS_TOKEN)")
     lines.append(

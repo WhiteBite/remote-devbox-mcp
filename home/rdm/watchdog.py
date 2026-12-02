@@ -161,6 +161,8 @@ def run(
                 from rdm import cli as _cli
 
                 env_map.update(envfile.EnvFile.load(_cli.ENV_FILE).as_map())
+                # активный профиль тоже перечитывается: use/disable не должен ждать рестарт watchdog
+                active = env_map.get("ACTIVE_PROFILE", "")
                 if not netprobe.can_connect(procman.INGRESS_PORT):
                     if _cli_action_in_flight():
                         _log(log_path, "ingress proxy dead: cli action in flight, skip restart")
@@ -212,7 +214,19 @@ def run(
                             from rdm import cli as _cli
 
                             profile = _cli._with_runner(profiles.load(profile_path), active)
-                            procman.restart_host_services(profile, active, _HOME, env_map.get("MCP_PUBLIC_TOKEN", ""))
+                            env_file = _cli.envfile.EnvFile.load(_cli.ENV_FILE)
+                            before_token = env_file.get("HOSTMCP_TOKEN") or ""
+                            hostmcp_token = _cli._ensure_hostmcp_token(env_file, profile)
+                            if hostmcp_token != before_token:
+                                env_file.write(_cli.ENV_FILE)
+                                env_map.update(env_file.as_map())
+                            procman.restart_host_services(
+                                profile,
+                                active,
+                                _HOME,
+                                env_map.get("MCP_PUBLIC_TOKEN", ""),
+                                hostmcp_token=hostmcp_token,
+                            )
                             fresh = _cli.envfile.EnvFile.load(_cli.ENV_FILE).as_map()
                             if profile.exposed_mcps and fresh.get("GATEWAY_TOKEN"):
                                 procman.start_gateway(profile, fresh["GATEWAY_TOKEN"], _HOME)

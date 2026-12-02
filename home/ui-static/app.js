@@ -2,7 +2,7 @@ const $ = (id) => document.getElementById(id);
 const SVGNS = "http://www.w3.org/2000/svg";
 const BEAT_MS = 1000;
 const POLL_EVERY = 4;
-const LOG_SOURCES = ["host", "ingress", "watchdog", "runner"];
+const LOG_SOURCES = ["host", "ingress", "watchdog", "runner", "hostmcp"];
 
 const el = {};
 const state = {
@@ -207,6 +207,28 @@ function renderHero(s) {
   el.watchdogState.replaceChildren();
   el.watchdogState.appendChild(h("span", "dot " + (wd ? "ok" : "idle")));
   el.watchdogState.appendChild(document.createTextNode(wd ? "running" : "stopped"));
+
+  renderHostAccess(s);
+}
+
+function renderHostAccess(s) {
+  // данные — из manifest.host_access (пишет render.build_manifest); probe порта
+  // опционален: s.ports.hostmcp появится, когда статус начнёт его опрашивать
+  const ha = (s && s.manifest && s.manifest.host_access) || null;
+  const tier = ha && ha.tier ? String(ha.tier) : "off";
+  const known = ["off", "diag", "admin"].includes(tier);
+  const cls = known ? tier : "off";
+  el.hostAccessBadge.className = "tier-badge " + cls;
+  el.hostAccessBadge.textContent = known ? tier : "off";
+  const tile = el.hostAccessBadge.closest(".tile");
+  if (tile) tile.style.setProperty("--host-access-color", "var(--" + (cls === "admin" ? "err" : cls === "diag" ? "warn" : "idle") + ")");
+  if (!ha) {
+    el.hostAccessSub.textContent = "machine diag/admin surface — off";
+    return;
+  }
+  const probe = s && s.ports ? s.ports.hostmcp : undefined;
+  const alive = probe === undefined || probe === null ? "" : probe ? " · alive" : " · down";
+  el.hostAccessSub.textContent = (ha.path || "/p/" + ha.port + "/mcp") + alive + " · operator PC, no container isolation";
 }
 
 function renderClock() {
@@ -435,6 +457,21 @@ function renderManifest() {
       list.appendChild(row);
     }
     body.appendChild(list);
+  }
+
+  if (m.host_access && typeof m.host_access === "object") {
+    const ha = m.host_access;
+    body.appendChild(h("div", "subhead", "host access"));
+    const grid2 = h("div", "metric-grid");
+    grid2.appendChild(metricBox("tier", ha.tier));
+    grid2.appendChild(metricBox("port", ha.port));
+    grid2.appendChild(metricBox("path", ha.path));
+    grid2.appendChild(metricBox("token", ha.token));
+    body.appendChild(grid2);
+    if (ha.warning) body.appendChild(h("div", "tile-sub", String(ha.warning)));
+    if (Array.isArray(ha.tools) && ha.tools.length) {
+      body.appendChild(chipList(ha.tools));
+    }
   }
 
   if (Array.isArray(m.bridge_tools) && m.bridge_tools.length) {
@@ -787,6 +824,7 @@ const COMMANDS = [
   { group: "Log source", label: "Logs: ingress", icon: "terminal", run: () => setSource("ingress") },
   { group: "Log source", label: "Logs: watchdog", icon: "terminal", run: () => setSource("watchdog") },
   { group: "Log source", label: "Logs: runner", icon: "terminal", run: () => setSource("runner") },
+  { group: "Log source", label: "Logs: hostmcp", icon: "terminal", run: () => setSource("hostmcp") },
 ];
 
 let paletteItems = [];
@@ -873,6 +911,7 @@ function cacheDom() {
     profileName: "profile-name", profileSource: "profile-source",
     modeBadge: "mode-badge", toolchainChips: "toolchain-chips",
     ingressUrl: "ingress-url", ingressCopy: "ingress-copy", watchdogState: "watchdog-state",
+    hostAccessBadge: "host-access-badge", hostAccessSub: "host-access-sub",
     logRiver: "log-river", logMeta: "log-meta", logFilter: "log-filter", logLive: "log-live",
     handoffPre: "handoff-pre", handoffBadge: "handoff-badge", btnReveal: "btn-reveal",
     revealLabel: "reveal-label", btnCopyHandoff: "btn-copy-handoff",

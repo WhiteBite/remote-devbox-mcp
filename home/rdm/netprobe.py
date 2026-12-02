@@ -12,12 +12,17 @@ import urllib.request
 
 from rdm import runtime, tunnels
 
+# Direct-opener без системного прокси: urllib.request.urlopen по умолчанию
+# ходит через Windows system proxy, и мёртвый корпоративный прокси превращал
+# loopback-пробу в 16-секундный сталл (инцидент с зависшим detect).
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def probe_http(url: str, token: str | None, timeout: float = 10.0) -> int:
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _DIRECT_OPENER.open(request, timeout=timeout) as response:
             return int(response.status)
     except urllib.error.HTTPError as error:
         return int(error.code)
@@ -44,7 +49,10 @@ def _relay_url(env_map: dict[str, str], compose_file: str | None) -> str:
     return (env_map.get("RELAY_URL") or "").strip()
 
 
-_TUNNEL_DEAD_CODES = frozenset({0, 502, 503, 504, 530})
+# 407/403 — типичные ответы перехватившего прокси/чужого ingress: манифест-путь
+# отдаётся самим ingress-proxy, 403 там означает сломанный апстрим, а не живой
+# туннель; считать такое «живым» — ложноположительный health.
+_TUNNEL_DEAD_CODES = frozenset({0, 403, 407, 502, 503, 504, 530})
 
 
 def tunnel_alive(url: str, token: str | None, timeout: float = 8.0) -> bool:

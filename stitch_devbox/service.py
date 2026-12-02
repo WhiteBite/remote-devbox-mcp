@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -682,11 +684,37 @@ def _refresh_manifest_if_active(rdm: Any, name: str) -> None:
         rdm.cli._refresh_manifest_from_env()
 
 
+def _norm_profile_key(key: object) -> str:
+    """Та же ASCII-нормализация, что в rdm.profiles._norm (без Unicode-обхода)."""
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+
+
+def _host_access_value(data: dict[str, Any]) -> tuple[bool, str]:
+    found = False
+    value = "off"
+    for key, raw in data.items():
+        if _norm_profile_key(key) == "hostaccess":
+            found = True
+            value = str(raw or "off").lower()
+    return found, value
+
+
+def _raw_profile_host_access(path: Path) -> str:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "off"
+    if not isinstance(data, dict):
+        return "off"
+    return _host_access_value(data)[1]
+
+
 def profile_put(name: str, json_text: str) -> dict[str, Any]:
     rdm = _rdm()
     if not name or not rdm.cli._NAME_RE.fullmatch(name):
         raise ValueError(f"invalid profile name: {name!r}")
     path = rdm.profiles.find(name)
+    existed = path is not None
     if path is None:
         path = rdm.profiles.new_path(name)
     try:
@@ -695,6 +723,17 @@ def profile_put(name: str, json_text: str) -> dict[str, Any]:
         return {"valid": False, "errors": [f"json: {exc}"]}
     if not isinstance(data, dict):
         return {"valid": False, "errors": ["json: expected an object"]}
+    has_host_access, incoming = _host_access_value(data)
+    if has_host_access:
+        current = _raw_profile_host_access(path) if existed else "off"
+        if incoming != current:
+            return {
+                "valid": False,
+                "errors": [
+                    "host_access изменяется только через host_access_enable/host_access_disable; "
+                    "generic profile_put для этого поля запрещён"
+                ],
+            }
     if not data.get("git_name") or not data.get("git_email"):
         fallback_name, fallback_email, _ = _git_identity(str(data.get("project_dir") or ""))
         if not data.get("git_name"):
@@ -872,47 +911,159 @@ def profile_use(name: str) -> dict[str, Any]:
     return _queue_submit("apply_use", name)
 
 
+def _active_profile_parts(rdm: Any) -> tuple[dict[str, str], str, Path, Any]:
+    env_map = rdm.envfile.EnvFile.load(rdm.cli.ENV_FILE).as_map()
+    name = str(env_map.get("ACTIVE_PROFILE") or "")
+    if not name:
+        raise ValueError("нет активного профиля")
+    path = rdm.profiles.find(name)
+    if path is None:
+        raise ValueError(f"profile not found: {name}")
+    profile = rdm.cli._load_active_profile(env_map)
+    if profile is None:
+        raise ValueError(f"profile unreadable: {name}")
+    return env_map, name, path, profile
+
+
+def _write_profile_host_access(path: Path, tier: str) -> None:
+    """Точечно меняет host_access в JSON профиля без потери остальных полей."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"profile unreadable: {path.name}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"profile unreadable: {path.name}")
+    for candidate in list(data):
+        if _norm_profile_key(candidate) == "hostaccess":
+            del data[candidate]
+    data["host_access"] = tier
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _ensure_hostmcp_token(rdm: Any, *, rotate: bool = False) -> str:
+    env = rdm.envfile.EnvFile.load(rdm.cli.ENV_FILE)
+    token = env.get("HOSTMCP_TOKEN") or ""
+    if rotate or not token:
+        token = secrets.token_urlsafe(32)
+        env.set("HOSTMCP_TOKEN", token)
+        env.write(rdm.cli.ENV_FILE)
+    return token
+
+
+def _hostmcp_port(rdm: Any, profile: Any) -> int:
+    return (profile.host_mcp_port if profile else None) or rdm.ports.DEFAULT_HOSTMCP_PORT
+
+
+def _kill_hostmcp_processes(rdm: Any, port: int) -> list[int]:
+    """Остановить только host-mcp backend и его auth-proxy на port/port+1."""
+    killed: list[int] = []
+    for busy in (port, port + 1):
+        pid = rdm.hostos.find_pid_by_port(busy)
+        if pid is None or pid in killed:
+            continue
+        if (
+            rdm.hostos.cmdline_matches(pid, "host-mcp.py")
+            or rdm.hostos.cmdline_matches(pid, " hostmcp")
+            or rdm.hostos.cmdline_matches(pid, "proxy")
+        ):
+            rdm.hostos.kill_tree(pid)
+            killed.append(pid)
+    return killed
+
+
 def host_access_status() -> dict[str, Any]:
-    """Host-access surface: tier, порт, жив ли процесс host-mcp."""
+    """Честный статус host-access: auth-proxy и backend проверяются раздельно."""
     rdm = _rdm()
     env_map = rdm.envfile.EnvFile.load(rdm.cli.ENV_FILE).as_map()
     profile = rdm.cli._load_active_profile(env_map)
     tier = (profile.host_access if profile else "off") or "off"
-    port = (profile.host_mcp_port if profile else None) or rdm.ports.DEFAULT_HOSTMCP_PORT
-    alive = False
+    port = _hostmcp_port(rdm, profile)
+    proxy_alive = False
+    backend_alive = False
     pid = None
     if tier != "off":
         pid = rdm.hostos.find_pid_by_port(port)
-        alive = bool(pid) or rdm.netprobe.can_connect(port + 1, timeout=0.5)
+        proxy_alive = bool(pid) or rdm.netprobe.can_connect(port, timeout=0.5)
+        backend_alive = rdm.netprobe.can_connect(port + 1, timeout=0.5)
     return {
         "tier": tier,
         "port": port if tier != "off" else None,
-        "alive": alive,
+        "alive": proxy_alive and backend_alive,
+        "proxy_alive": proxy_alive,
+        "backend_alive": backend_alive,
         "pid": pid,
         "endpoint": f"/p/{port}/mcp" if tier != "off" else None,
         "warning": "операции на реальном ПК оператора, без контейнерной изоляции" if tier != "off" else "",
     }
 
 
-def host_access_kill() -> dict[str, Any]:
-    """Kill-switch: остановить host-mcp процесс (и его auth-proxy) по маркеру cmdline.
-
-    Не трогает остальные host-сервисы и стек; повторный запуск — через
-    devbox.py use / watchdog, если host_access включён в профиле.
-    """
+def host_access_restart() -> dict[str, Any]:
+    """Только убить процессы host-mcp; watchdog/use может поднять их снова."""
     rdm = _rdm()
-    env_map = rdm.envfile.EnvFile.load(rdm.cli.ENV_FILE).as_map()
-    profile = rdm.cli._load_active_profile(env_map)
-    port = (profile.host_mcp_port if profile else None) or rdm.ports.DEFAULT_HOSTMCP_PORT
-    killed: list[int] = []
-    for busy in (port, port + 1):
-        pid = rdm.hostos.find_pid_by_port(busy)
-        if pid is None:
-            continue
-        if rdm.hostos.cmdline_matches(pid, "host-mcp.py") or rdm.hostos.cmdline_matches(pid, " hostmcp") or rdm.hostos.cmdline_matches(pid, "proxy"):
-            rdm.hostos.kill_tree(pid)
-            killed.append(pid)
-    return {"killed": killed, "port": port, "note": "watchdog может перезапустить, если host_access включён; для полного отключения поставь host_access=off в профиле"}
+    _, _, _, profile = _active_profile_parts(rdm)
+    port = _hostmcp_port(rdm, profile)
+    killed = _kill_hostmcp_processes(rdm, port)
+    return {
+        "killed": killed,
+        "port": port,
+        "note": "watchdog может перезапустить host-mcp, потому что host_access остаётся включённым",
+    }
+
+
+def host_access_disable() -> dict[str, Any]:
+    """Настоящий kill-switch: профиль off, процессы убиты, HOSTMCP_TOKEN ротирован."""
+    rdm = _rdm()
+    _, name, path, profile = _active_profile_parts(rdm)
+    port = _hostmcp_port(rdm, profile)
+    _write_profile_host_access(path, "off")
+    killed = _kill_hostmcp_processes(rdm, port)
+    token = _ensure_hostmcp_token(rdm, rotate=True)
+    return {
+        "disabled": True,
+        "profile": name,
+        "killed": killed,
+        "port": port,
+        "token_rotated": bool(token),
+        "note": "host_access=off записан в активный профиль; watchdog не должен восстановить host-mcp",
+    }
+
+
+def host_access_kill() -> dict[str, Any]:
+    """Backward-compatible alias старого kill-switch: теперь это полное disable."""
+    return host_access_disable()
+
+
+def host_access_enable(tier: str, confirm: bool = False) -> dict[str, Any]:
+    """Официальный enable-flow: validate tier, записать профиль и применить use."""
+    normalized = str(tier or "").strip().lower()
+    if normalized not in ("off", "diag", "admin"):
+        raise ValueError("tier must be one of: off, diag, admin")
+    if normalized == "admin" and confirm is not True:
+        return {
+            "accepted": False,
+            "reason": "admin tier requires explicit confirm=true in the request",
+        }
+    rdm = _rdm()
+    if _queue is not None and _queue.busy():
+        return {"accepted": False, "reason": "another action is already running"}
+    _, name, path, profile = _active_profile_parts(rdm)
+    _write_profile_host_access(path, normalized)
+    extra: dict[str, Any] = {}
+    if normalized != "off":
+        _ensure_hostmcp_token(rdm)
+    else:
+        # off через официальный flow тоже гасит текущие процессы немедленно;
+        # queued apply_use затем уберёт hostmcp-порт из env/manifest/ingress.
+        port = _hostmcp_port(rdm, profile)
+        extra = {
+            "killed": _kill_hostmcp_processes(rdm, port),
+            "token_rotated": bool(_ensure_hostmcp_token(rdm, rotate=True)),
+        }
+    result = _queue_submit("apply_use", name)
+    result.update({"tier": normalized, "profile": name, **extra})
+    if not result.get("accepted"):
+        result["warning"] = "profile уже изменён, но apply_use не поставлен в очередь"
+    return result
 
 
 def stop_host() -> dict[str, Any]:
@@ -1052,6 +1203,7 @@ def agent_prompt(
     env_map = rdm.envfile.EnvFile.load(rdm.cli.ENV_FILE).as_map()
     ingress_url = rdm.netprobe.issued_url(env_map, rdm.cli.COMPOSE_FILE)
     gateway_port = rdm.cli._gateway_port(env_map)
+    hostmcp_port, hostmcp_tier = rdm.cli._hostmcp_access(env_map)
     prompt_text = rdm.prompt.compose_prompt(
         env_map,
         ingress_url,
@@ -1065,6 +1217,8 @@ def agent_prompt(
         client,
         gateway_port=gateway_port,
         gateway_mcps=_gateway_mcps(env_map, gateway_port),
+        hostmcp_port=hostmcp_port,
+        hostmcp_tier=hostmcp_tier,
     )
     ports = rdm.ui.api.build_status(0).get("ports", {}) or {}
     runner_port = rdm.cli._runner_port(env_map)
@@ -1082,6 +1236,8 @@ def agent_prompt(
         full,
         runner_port=rdm.cli._runner_port(env_map),
         gateway_port=gateway_port,
+        hostmcp_port=hostmcp_port,
+        hostmcp_tier=hostmcp_tier,
     )
     return {"prompt": prompt_text, "masked": not full, "ready": ready, "connection": connection}
 

@@ -225,6 +225,47 @@ the owner explicitly put it in a `full` server's allowlist. Servers
 notification streams are not resumable: after a disconnect re-initialize a new
 session instead of expecting missed events.
 
+### Host access (`host_*` tools — the operator's real PC)
+
+When the hand-off block carries `HOST_MCP_URL=` and `HOSTMCP_TOKEN=` lines, the
+user exposes a fifth surface: machine diagnostics/administration of **their own
+PC** — NOT the project container. Endpoint `<INGRESS>/p/<port>/mcp` (default
+port 8801), bearer `HOSTMCP_TOKEN` — distinct from `HOST_TOKEN` (runner) and
+not interchangeable with it (401 = wrong token). Plain MCP, no job protocol:
+use `call` with a separate conf, same as runner/supervisor.
+
+Four surfaces that must not be confused:
+
+| Surface | What it is | Use for |
+|---|---|---|
+| bridge/toolbox `/p/8787/mcp` | project container: `read/edit/write/bash` in `/workspace` | ALL project work — the default |
+| runner `run_<name>` (HOST_TOKEN) | host commands declared by the project profile | only what the profile declares |
+| host-access `host_*` (HOSTMCP_TOKEN) | operator machine: network/disk/processes/services/packages/cleanup | machine tasks only |
+| `RUNTIME=host` | project bash running uncontainerized | not a surface — a dangerous runtime mode, never a target |
+
+Machine-readable rules:
+
+1. Use `host_*` ONLY for machine tasks (network, disk, processes, services,
+   packages, cleanup). Never as a generic shell replacement; never for project
+   work — the bridge exists for that.
+2. Tiers: `diag` = read-only diagnostics (`host_system_info`,
+   `host_disk_usage`, `host_processes`, `host_services`, `host_net_summary`,
+   `host_net_test`, `host_net_listeners`, `host_file_read`); `admin` = diag +
+   mutations (`host_package_search/install/remove`, `host_clean_temp`,
+   `host_service_control`). The active tier and exact tool list live in the
+   `host_access` section of `/p/9000/manifest.json` — read it, do not guess.
+3. Mandatory workflows: `host_package_search` BEFORE any
+   `host_package_install` (install by exact package id);
+   `host_clean_temp` always with `dry_run=true` first, report what would be
+   deleted, execute only after that.
+4. Mutations may pop a UAC prompt on the operator's screen: the call can hang
+   or time out while the user clicks it. NEVER retry-loop — one timeout or
+   denial means stop and report to the user ("action awaits UAC confirmation
+   on your PC").
+5. The user can kill the surface at any moment (kill-switch): a vanished
+   endpoint is a policy decision, not a tunnel outage — ask, do not work
+   around it.
+
 ## OpenCode integration
 
 For a **local** OpenCode install driving the devbox:

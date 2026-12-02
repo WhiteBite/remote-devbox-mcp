@@ -246,7 +246,7 @@ def build_manifest(
             "tier": profile.host_access,
             "port": hostmcp_port,
             "path": f"/p/{hostmcp_port}/mcp",
-            "token": "HOST_TOKEN",
+            "token": "HOSTMCP_TOKEN",
             "tools": list(hostmcp_tools(profile.host_access)),
             "warning": "операции выполняются на машине оператора без контейнерной изоляции",
         }
@@ -287,11 +287,25 @@ def render_agents_md(
     ]
     if profile.host_access != "off":
         hostmcp_port = profile.host_mcp_port or ports.DEFAULT_HOSTMCP_PORT
+        tier = profile.host_access
         parts += [
             "## Host access (machine of the operator)",
-            f"- tier: {profile.host_access}; endpoint: /p/{hostmcp_port}/mcp (HOST_TOKEN)",
-            "- ВНИМАНИЕ: эти тулы работают с реальным ПК оператора, а не с контейнером.",
-            "- tools: " + ", ".join(hostmcp_tools(profile.host_access)),
+            f"- tier: {tier}; endpoint: /p/{hostmcp_port}/mcp; token: HOSTMCP_TOKEN (Bearer)",
+            "- ВНИМАНИЕ: host_* тулы работают с реальным ПК оператора, а не с контейнером проекта.",
+            "- diag = только чтение/диагностика; admin = + мутации (пакеты, очистка, службы).",
+            "- tools: " + ", ".join(hostmcp_tools(tier)),
+            "- Четыре разные поверхности — не путать:",
+            "  bridge/toolbox = проект в контейнере (/workspace): read/edit/bash — вся работа с кодом;",
+            "  runner = host-команды, объявленные профилем проекта (run_<имя>);",
+            "  host-access (этот endpoint) = диагностика/администрирование самого ПК оператора;",
+            "  RUNTIME=host = bash проекта без контейнера — опасный режим, не host-access.",
+            "- Обязательные правила host_*:",
+            "  host_* — только для задач машины (сеть/диск/процессы/службы/пакеты/очистка),",
+            "  НИКОГДА не как замена generic-shell для работы с проектом;",
+            "  перед host_package_install всегда host_package_search (точный id пакета);",
+            "  host_clean_temp — сначала dry_run=true, потом выполнение;",
+            "  действие может поднять окно UAC у оператора — не ретрай-лупить:",
+            "  один таймаут = стоп и репорт пользователю.",
         ]
     parts += [
         "## Back-pointers",

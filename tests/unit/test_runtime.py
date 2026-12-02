@@ -25,7 +25,7 @@ def test_resolve_auto_ladder(monkeypatch) -> None:
     monkeypatch.setattr(runtime, "detect", lambda force=False: snap(False, False, ["Ubuntu"]))
     assert runtime.resolve({"RUNTIME": "auto"}) == "wsl"
     monkeypatch.setattr(runtime, "detect", lambda force=False: snap(False))
-    assert runtime.resolve({"RUNTIME": "auto"}) == "host"
+    assert runtime.resolve({"RUNTIME": "auto"}) == "unavailable"
 
 
 def test_backend_for_picks_class(monkeypatch) -> None:
@@ -37,6 +37,28 @@ def test_backend_for_picks_class(monkeypatch) -> None:
     backend = runtime.backend_for({"RUNTIME": "wsl", "WSL_DISTRO": "Ubuntu-24.04"})
     assert isinstance(backend, runtime.WslBackend)
     assert backend.distro == "Ubuntu-24.04"
+
+
+def test_backend_for_auto_unavailable_never_falls_back_to_host(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        runtime,
+        "detect",
+        lambda force=False: {"docker": False, "podman": False, "wsl": [], "tools": {}},
+    )
+
+    backend = runtime.backend_for({"RUNTIME": "auto"}, "compose.yml")
+
+    assert isinstance(backend, runtime.UnavailableBackend)
+    assert backend.toolbox_up() == 1
+    assert "Запусти Docker Desktop" in capsys.readouterr().err
+
+
+def test_explicit_host_runtime_prints_loud_warning(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(runtime, "_host_warning_printed", False)
+
+    assert isinstance(runtime.backend_for({"RUNTIME": "host"}), runtime.HostBackend)
+
+    assert "без контейнерной изоляции" in capsys.readouterr().err
 
 
 def test_docker_backend_delegates_to_compose(monkeypatch) -> None:
@@ -182,3 +204,82 @@ def test_host_bin_prefers_cmd_on_windows(monkeypatch) -> None:
     assert runtime._host_bin("npm") == "D:\nodejs\npm.cmd"
     monkeypatch.setattr(runtime.sys, "platform", "linux")
     assert runtime._host_bin("npm") == "D:\nodejs\npm"
+
+
+def test_install_bridge_passes_cwd_to_npm(monkeypatch, tmp_path) -> None:
+    """npm-шаги обязаны идти в каталоге клона: без cwd npm ci собирал чужой проект."""
+    backend = runtime.HostBackend({})
+    backend.bridge_dir = tmp_path / "bridge"
+    (backend.bridge_dir / ".git").mkdir(parents=True)
+    monkeypatch.setattr(runtime, "_host_bin", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(runtime.HostBackend, "_warm_native_cache", lambda self: None)
+    calls: list[tuple[list[str], object]] = []
+
+    def fake_run(argv, timeout=15, cwd=None):
+        calls.append((argv, cwd))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(runtime, "_run_quiet", fake_run)
+    assert backend._install_bridge() is True
+    npm_calls = [(argv, cwd) for argv, cwd in calls if "/bin/npm" in argv[0]]
+    assert len(npm_calls) == 3
+    for _argv, cwd in npm_calls:
+        assert cwd == backend.bridge_dir
+    # маркер пишется только после всех шагов
+    assert (backend.bridge_dir / ".install-ok").read_text(encoding="utf-8").strip() == runtime.BRIDGE_COMMIT
+
+
+def test_bridge_not_installed_without_marker(monkeypatch, tmp_path) -> None:
+    """package.json клона — не признак установки: упавший install переустанавливается."""
+    backend = runtime.HostBackend({})
+    backend.bridge_dir = tmp_path / "bridge"
+    backend.bridge_dir.mkdir(parents=True)
+    (backend.bridge_dir / "package.json").write_text("{}", encoding="utf-8")
+    assert backend._bridge_installed() is False
+    (backend.bridge_dir / ".install-ok").write_text(runtime.BRIDGE_COMMIT + "\n", encoding="utf-8")
+    assert backend._bridge_installed() is True
+
+
+def test_install_bridge_failure_removes_marker(monkeypatch, tmp_path) -> None:
+    backend = runtime.HostBackend({})
+    backend.bridge_dir = tmp_path / "bridge"
+    (backend.bridge_dir / ".git").mkdir(parents=True)
+    monkeypatch.setattr(runtime, "_host_bin", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(runtime.HostBackend, "_warm_native_cache", lambda self: None)
+
+    def fake_run(argv, timeout=15, cwd=None):
+        rc = 1 if "ci" in argv else 0
+        return subprocess.CompletedProcess(argv, rc, "", "boom")
+
+    monkeypatch.setattr(runtime, "_run_quiet", fake_run)
+    assert backend._install_bridge() is False
+    assert not (backend.bridge_dir / ".install-ok").exists()
+
+
+def test_wsl_distros_decodes_utf16(monkeypatch) -> None:
+    """wsl -l -q печатает UTF-16LE — не-ASCII имена не должны давать mojibake."""
+    payload = "Ubuntu\r\ndocker-desktop\r\nдомашний\r\n".encode("utf-16-le")
+    monkeypatch.setattr(runtime.sys, "platform", "win32")
+    monkeypatch.setattr(runtime.shutil, "which", lambda name: "wsl.exe")
+    monkeypatch.setattr(
+        runtime.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, payload, b""),
+    )
+    assert runtime.wsl_distros() == ["Ubuntu", "домашний"]
+
+
+def test_resolve_prefers_pinned_runtime(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        runtime,
+        "detect",
+        lambda force=False: {"docker": True, "podman": False, "wsl": [], "tools": {}},
+    )
+    env = {"RUNTIME": "auto", "RUNTIME_EFFECTIVE": "wsl"}
+    runtime._runtime_notice_printed = False
+    assert runtime.resolve(env) == "wsl"
+    assert "runtime changed" in capsys.readouterr().err
+    # пин совпадает со свежим резолвом — без заметки
+    runtime._runtime_notice_printed = False
+    assert runtime.resolve({"RUNTIME": "auto", "RUNTIME_EFFECTIVE": "docker"}) == "docker"
+    assert "runtime changed" not in capsys.readouterr().err

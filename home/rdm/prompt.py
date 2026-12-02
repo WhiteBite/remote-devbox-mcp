@@ -11,6 +11,8 @@ def connection_payload(
     full: bool,
     runner_port: int | None = None,
     gateway_port: int | None = None,
+    hostmcp_port: int | None = None,
+    hostmcp_tier: str = "",
 ) -> dict[str, object]:
     bridge_token = env_map.get("MCP_BEARER_TOKEN", "")
     base = ingress_url.rstrip("/")
@@ -40,6 +42,16 @@ def connection_payload(
                 "url": f"{base}/p/{gateway_port}/mcp" if base else "",
                 "token": gateway_token if full else mask(gateway_token),
                 "note": "owner MCP servers via gateway",
+            }
+        )
+    if hostmcp_port:
+        hostmcp_token = env_map.get("HOSTMCP_TOKEN", "")
+        endpoints.append(
+            {
+                "id": "host-access",
+                "url": f"{base}/p/{hostmcp_port}/mcp" if base else "",
+                "token": hostmcp_token if full else mask(hostmcp_token),
+                "note": f"host-access: реальный ПК оператора, tier={hostmcp_tier or 'diag'} — не контейнер проекта",
             }
         )
     return {
@@ -152,7 +164,8 @@ def _bootstrap(runner_port: int | None) -> str:
 
 def _accesses(env_map: dict[str, str], ingress_url: str, full: bool, preview_url: str,
               runner_port: int | None, self_authed_ports: tuple[int, ...], number: int = 3,
-              gateway_port: int | None = None, gateway_pointer: str = "") -> str:
+              gateway_port: int | None = None, gateway_pointer: str = "",
+              hostmcp_port: int | None = None, hostmcp_tier: str = "") -> str:
     block = chat_block(
         env_map,
         ingress_url,
@@ -161,6 +174,8 @@ def _accesses(env_map: dict[str, str], ingress_url: str, full: bool, preview_url
         runner_port=runner_port,
         self_authed_ports=self_authed_ports,
         gateway_port=gateway_port,
+        hostmcp_port=hostmcp_port,
+        hostmcp_tier=hostmcp_tier,
     )
     kept = [line for line in block.splitlines() if not line.startswith(_CHAT_DROP_PREFIXES)]
     lines = [f"## {number}. Доступы", *kept]
@@ -393,6 +408,8 @@ def compose_prompt(
     client: str = "universal",
     gateway_port: int | None = None,
     gateway_mcps: tuple[tuple[str, str, tuple[str, ...]], ...] | None = None,
+    hostmcp_port: int | None = None,
+    hostmcp_tier: str = "",
 ) -> str:
     if client != "universal" and client not in CLIENTS:
         raise ValueError(
@@ -414,6 +431,7 @@ def compose_prompt(
             _accesses(
                 env_map, ingress_url, full, preview_url, runner_port, self_authed_ports,
                 gateway_port=gateway_port, gateway_pointer=gateway_pointer,
+                hostmcp_port=hostmcp_port, hostmcp_tier=hostmcp_tier,
             ),
         ]
         if profile is not None:
@@ -444,6 +462,7 @@ def compose_prompt(
         _accesses(
             env_map, ingress_url, full, preview_url, runner_port, self_authed_ports, number=4,
             gateway_port=gateway_port,
+            hostmcp_port=hostmcp_port, hostmcp_tier=hostmcp_tier,
         ),
     ]
     if profile is not None:

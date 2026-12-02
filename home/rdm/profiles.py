@@ -364,7 +364,7 @@ def write_raw(path: str | os.PathLike[str], data: dict) -> None:
 
 def validate(profile: Profile) -> list[str]:
     # отложенный импорт: ports импортирует profiles на уровне модуля
-    from rdm.ports import COCKPIT_PORT, DEFAULT_GATEWAY_PORT
+    from rdm.ports import COCKPIT_PORT, DEFAULT_GATEWAY_PORT, DEFAULT_HOSTMCP_PORT
 
     problems: list[str] = []
     if not profile.project_dir:
@@ -461,8 +461,10 @@ def validate(profile: Profile) -> list[str]:
     if host_access not in ("off", "diag", "admin"):
         problems.append("R42: $HostAccess должен быть off, diag или admin")
     hostmcp_port = profile.host_mcp_port
-    if host_access != "off" and hostmcp_port is not None and (hostmcp_port < 1 or hostmcp_port > 65535):
-        problems.append("R43: $HostMcpPort 1-65535")
+    if host_access != "off" and hostmcp_port is not None and not 1 <= hostmcp_port <= 65534:
+        # bearer-сервис hostmcp занимает ПАРУ портов (port и port+1 backend),
+        # поэтому 65535 недопустим — backend не влезает в диапазон
+        problems.append("R43: $HostMcpPort 1-65534 (bearer-сервис занимает порт и порт+1)")
 
     allowed: list[int] = []
     for port in profile.allowed_ports:
@@ -486,8 +488,9 @@ def validate(profile: Profile) -> list[str]:
             protected.update((service.port, service.port + 1))
     if runner_port:
         protected.update((runner_port, runner_port + 1))
+    hostmcp_effective = hostmcp_port if hostmcp_port is not None else DEFAULT_HOSTMCP_PORT
     if host_access != "off":
-        protected.update(((hostmcp_port or 8801), (hostmcp_port or 8801) + 1))
+        protected.update((hostmcp_effective, hostmcp_effective + 1))
     ordered: list[tuple[int, int]] = []
     for lo, hi in ranges:
         if not 1 <= lo <= 65535 or not 1 <= hi <= 65535:
@@ -591,6 +594,30 @@ def validate(profile: Profile) -> list[str]:
         for i, command in enumerate(profile.runner_commands, 1):
             if command.port == naked:
                 problems.append(f"R20: RunnerCommand[{i}]: port {naked} — HTTP раннера без авторизации")
+
+    if host_access != "off" and 1 <= hostmcp_effective <= 65534:
+        # Порт-пара hostmcp (bearer + backend +1) не должна пересекаться ни с
+        # одной занятой парой/портом стека: коллизия backend'а молча вешала бы
+        # сервис на чужой listener.
+        occupied: dict[int, str] = {
+            BRIDGE_PORT: f"портом моста {BRIDGE_PORT}",
+            BRIDGE_PORT + 1: f"портом моста {BRIDGE_PORT}",
+            COCKPIT_PORT: f"cockpit-портом {COCKPIT_PORT}",
+        }
+        if runner_port:
+            occupied[runner_port] = f"runner-портом {runner_port}"
+            occupied[runner_port + 1] = f"runner-портом {runner_port}"
+        if profile.exposed_mcps:
+            gw_port = profile.gateway_port or DEFAULT_GATEWAY_PORT
+            occupied[gw_port] = f"GatewayPort {gw_port}"
+            occupied[gw_port + 1] = f"GatewayPort {gw_port}"
+        for service in profile.host_services:
+            occupied.setdefault(service.port, f"HostService {service.port}")
+            if service.auth == "bearer":
+                occupied.setdefault(service.port + 1, f"backend HostService {service.port}")
+        for hm_port in (hostmcp_effective, hostmcp_effective + 1):
+            if hm_port in occupied:
+                problems.append(f"R45: HostMcpPort {hm_port} конфликтует с {occupied[hm_port]}")
 
     project_root = Path(profile.project_dir).resolve()
     for mount in profile.deny_mounts:

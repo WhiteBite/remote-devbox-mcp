@@ -3,8 +3,8 @@
 
 Отдельная поверхность от sandbox/toolbox: агент здесь работает с реальным ПК —
 диагностика сети, диска, процессов, служб и (в admin-тировом режиме) установка
-пакетов и очистка. Контейнерной изоляции нет по дизайну; граница — строгая
-валидация аргументов и отсутствие произвольного shell.
+пакетов и очистка. Контейнерной изоляции нет по дизайну; граница — bearer-токен,
+строгая валидация аргументов и отсутствие произвольного shell.
 
 Тиры (env HOSTMCP_TIER):
 - `diag`  — только read-only диагностические тулы;
@@ -13,26 +13,32 @@
 валидированными аргументами (pattern runner-mcp, но операции зашиты в код,
 а не объявлены профилем).
 
-Элевация: процесс неэлеваирован. Действия, требующие admin (часть winget,
-sc.exe), честно возвращают ошибку или вызывают интерактивный UAC у оператора —
-silent elevation нет и не будет.
+Элевация: процесс не должен быть элеваирован. При запуске от администратора
+admin-тир degrade'ится в diag, если оператор явно не поставил HOSTMCP_ALLOW_ELEVATED=1.
+Действия, требующие admin (часть winget, sc.exe), честно возвращают ошибку или
+вызывают интерактивный UAC у оператора — silent elevation нет и не будет.
 
 Транспорт: streamable-http на 127.0.0.1, наружу через auth-proxy (bearer) +
-ingress /p/<port>/ — как runner-mcp. Каждый вызов — в tamper-evident аудит
-%TEMP%\\rdm-hostmcp\\audit.log (тот же формат, что у runner).
+ingress /p/<port>/ — как runner-mcp. Backend дополнительно сам требует
+HOSTMCP_TOKEN на каждом HTTP-запросе: proxy является первым периметром, а не
+единственным. Каждый вызов — в tamper-evident аудит
+%LOCALAPPDATA%\\rdm-hostmcp\\audit.log (тот же JSONL hash-chain, что у runner).
 """
 
+import hmac
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
+from rdm import hostos
 from rdm.redact import redact_text
 from rdm.runner.audit import _audit
 
@@ -49,47 +55,185 @@ _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-_]{0,40}$")
 
 _STDOUT_LIMIT = 60000
 _STDERR_LIMIT = 16000
+_MUTATION_LOCK = threading.Lock()
+_MUTATING_TOOLS = {
+    "host_package_install",
+    "host_package_remove",
+    "host_clean_temp",
+    "host_service_control",
+}
+_CRITICAL_SERVICES = {
+    "windefend",
+    "sense",
+    "wdnissvc",
+    "mpssvc",
+    "eventlog",
+    "wscsvc",
+    "vss",
+    "wbengine",
+}
+
+
+# --- bearer-аутентификация backend'а --------------------------------------
+
+
+def _authorization_valid(header: str | None, token: str) -> bool:
+    """Проверка Bearer без early-exit по значению токена.
+
+    Схему принимаем регистронезависимо по RFC 7235, сам токен — только exact
+    match через hmac.compare_digest. Пустой токен никогда не валиден.
+    """
+    if not header or not token or len(header) < 8 or header[:7].lower() != "bearer ":
+        return False
+    supplied = header[7:].encode("utf-8", errors="surrogatepass")
+    expected = token.encode("utf-8", errors="surrogatepass")
+    return bool(supplied) and hmac.compare_digest(supplied, expected)
+
+
+class _BearerAuthASGI:
+    """Минимальная ASGI-обёртка: 401 до MCP-диспетчера, включая initialize."""
+
+    def __init__(self, app, token: str):
+        self._app = app
+        self._token = token
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") not in ("http", "websocket"):
+            await self._app(scope, receive, send)
+            return
+        authorizations = [
+            value.decode("latin-1")
+            for name, value in scope.get("headers", [])
+            if name.decode("latin-1").lower() == "authorization"
+        ]
+        if len(authorizations) == 1 and _authorization_valid(authorizations[0], self._token):
+            await self._app(scope, receive, send)
+            return
+        if scope.get("type") == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        body = json.dumps({"error": "unauthorized"}, separators=(",", ":")).encode("ascii")
+        await send({
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+                (b"www-authenticate", b"Bearer"),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+def build_http_app(mcp: MCPServer, port: int, token: str):
+    """StreamableHTTP app с обязательной bearer-проверкой на каждом запросе."""
+    app = mcp.streamable_http_app(
+        streamable_http_path="/mcp",
+        transport_security=_transport_security(port),
+        host="127.0.0.1",
+    )
+    return _BearerAuthASGI(app, token)
+
+
+# --- базовые утилиты ---------------------------------------------------------
 
 
 def _decode(data: bytes) -> str:
     """Консольные утилиты Windows пишут в OEM cp866, PowerShell с принудительным
-    OutputEncoding — в UTF-8; пробуем UTF-8 и падаем на OEM."""
+    OutputEncoding — в UTF-8; пробуем UTF-8 и падаем на OEM.
+
+    Два краевых случая host_file_read: обрезка по лимиту посередине
+    многобайтового UTF-8 символа (strict-декод падал и ВЕСЬ файл уезжал в
+    cp866-мojibake — режем только неполный хвост) и UTF-16 файлы (BOM или
+    плотные NUL в первых байтах)."""
     if not data:
         return ""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+    sample = data[:64]
+    if len(sample) >= 4 and sample.count(b"\x00") * 2 >= len(sample):
+        # UTF-16 без BOM: ASCII-текст даёт NUL в каждом втором байте;
+        # чётные позиции — BE, нечётные — LE.
+        even_nuls = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+        odd_nuls = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+        codec = "utf-16-le" if odd_nuls >= even_nuls else "utf-16-be"
+        return data.decode(codec, errors="replace")
     try:
         return data.decode("utf-8")
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as error:
+        if error.reason == "unexpected end of data":
+            # обрезанный хвост многобайтового символа — выкидываем только его
+            return data[: error.start].decode("utf-8", errors="replace")
         return data.decode("cp866" if sys.platform == "win32" else "latin-1", errors="replace")
 
 
+def _system32_exe(name: str) -> str:
+    """Абсолютный путь к системной утилите, чтобы не исполнить одноимённый бинарь
+    из PATH; если файл неожиданно отсутствует — мягкий fallback на имя."""
+    if sys.platform != "win32":
+        return name[:-4] if name.lower().endswith(".exe") else name
+    candidate = os.path.join((os.environ.get("SystemRoot") or r"C:\Windows"), "System32", name)
+    return candidate if os.path.exists(candidate) else name
+
+
+def _powershell_exe() -> str:
+    if sys.platform != "win32":
+        return "pwsh"
+    candidate = os.path.join(
+        (os.environ.get("SystemRoot") or r"C:\Windows"),
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+    return candidate if os.path.exists(candidate) else "powershell.exe"
+
+
 def _run(argv: list[str], timeout: int = 20) -> dict:
-    """Фиксированный argv без shell; вывод урезан, timeout убивает процесс.
+    """Фиксированный argv без shell; вывод урезан, timeout убивает дерево.
     Байтовый захват: кодировка консольных утилит непредсказуема (cp866/utf-8),
-    разбор в _decode — text=True тут был бы гарантированным мојibake."""
+    разбор в _decode — text=True тут был бы гарантированным мојibake.
+    subprocess.run(timeout) убивает только прямого ребёнка: внуки инсталлеров
+    winget убегали сиротами — поэтому Popen + kill_tree, как в rdm.docker."""
+    popen_kwargs: dict[str, object] = {}
+    if sys.platform != "win32":
+        # своя process group, чтобы killpg в kill_tree добивал внуков
+        popen_kwargs["start_new_session"] = True
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
-            capture_output=True,
-            timeout=timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             creationflags=CREATE_NO_WINDOW,
+            **popen_kwargs,
         )
     except FileNotFoundError:
         return {"exit_code": 127, "stdout": "", "stderr": f"{argv[0]} не найден"}
+    except OSError as error:
+        return {"exit_code": 127, "stdout": "", "stderr": f"{argv[0]}: {error}"}
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        hostos.kill_tree(proc.pid)
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        proc.communicate()
         return {"exit_code": 124, "stdout": "", "stderr": f"timeout {timeout}s"}
     return {
         "exit_code": proc.returncode,
-        "stdout": redact_text(_decode(proc.stdout or b"")[:_STDOUT_LIMIT]),
-        "stderr": redact_text(_decode(proc.stderr or b"")[:_STDERR_LIMIT]),
+        "stdout": redact_text(_decode(stdout or b"")[:_STDOUT_LIMIT]),
+        "stderr": redact_text(_decode(stderr or b"")[:_STDERR_LIMIT]),
     }
 
 
 def _ps(script: str, timeout: int = 20) -> dict:
     """PowerShell с фиксированным скриптом; пользовательский ввод попадает
     внутрь только через _psq (single-quote с удвоением) после regex-валидации."""
-    exe = "powershell.exe" if sys.platform == "win32" else "pwsh"
     prefix = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-    return _run([exe, "-NoProfile", "-NonInteractive", "-Command", prefix + script], timeout=timeout)
+    return _run([_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", prefix + script], timeout=timeout)
 
 
 def _psq(value: str) -> str:
@@ -107,13 +251,12 @@ def _validate(pattern: re.Pattern, value: str, what: str) -> str:
     return value
 
 
-def _clamp_int(value: int | None, lo: int, hi: int, default: int) -> int:
+def _clamp_int(value: int | str | None, lo: int, hi: int, default: int) -> int:
     try:
         n = int(value) if value is not None else default
     except (TypeError, ValueError):
         n = default
     return max(lo, min(hi, n))
-
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -123,18 +266,524 @@ def _inside(path: Path, root: Path) -> bool:
     except (ValueError, OSError):
         return False
 
+
+def _loads_ps_json(result: dict):
+    """Разбор JSON из PowerShell-вывода; пустой/ошибочный вывод — None."""
+    if result.get("exit_code") != 0:
+        return None
+    text = (result.get("stdout") or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def _as_list(value) -> list:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _strip_mac_fields(value):
+    """Рекурсивно выкидывает MAC/PhysicalAddress из JSON-подобной структуры."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_mac_fields(item)
+            for key, item in value.items()
+            if "mac" not in re.sub(r"[^a-z0-9]", "", key.lower())
+            and "physicaladdress" not in re.sub(r"[^a-z0-9]", "", key.lower())
+        }
+    if isinstance(value, list):
+        return [_strip_mac_fields(item) for item in value]
+    return value
+
+
+def _ipv4_mask(prefix_length) -> str | None:
+    """Dotted-mask для IPv4 prefix length; невалидный prefix просто опускаем."""
+    try:
+        prefix = int(prefix_length)
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= prefix <= 32:
+        return None
+    bits = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF if prefix else 0
+    return ".".join(str((bits >> shift) & 0xFF) for shift in (24, 16, 8, 0))
+
+
+def _clean_ip_value(value: str) -> str:
+    """Убирает суффиксы вида (Preferred)/(Основной) из значения ipconfig."""
+    return re.sub(r"\s*\([^)]*\)\s*$", "", value.strip())
+
+
+def _parse_ipconfig_all(text: str) -> list[dict]:
+    """Минимальный parser ipconfig /all как fallback для машин без Net* cmdlets.
+
+    Raw-вывод наружу не возвращается; MAC/Physical Address здесь просто не
+    переносится в результат. Локализованные ключи распознаём по IPv4/IPv6/DNS и
+    паре слов mask/маска, gateway/шлюз.
+    """
+    ipv4_re = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    ipv6_re = re.compile(r"\b(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:.]*(?:%\d+)?\b")
+    adapters: list[dict] = []
+    current: dict | None = None
+    continuation = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continuation = ""
+            continue
+        header = stripped[:-1] if stripped.endswith(":") else ""
+        if header and ("adapter" in header.lower() or "адаптер" in header.lower()) and " . " not in header:
+            name = header
+            adapter_match = re.search(r"adapter\s+(.+)$", name, re.I)
+            if adapter_match:
+                name = adapter_match.group(1).strip() or header
+            current = {"name": name, "status": "", "ipv4": [], "ipv6": [], "gateway": [], "dns_servers": []}
+            adapters.append(current)
+            continuation = ""
+            continue
+        if current is None:
+            continue
+        labeled = re.match(r"^(.*?)(?:\.\s*)+:\s*(.*)$", stripped)
+        if labeled:
+            key = labeled.group(1).rstrip(" .").lower()
+            value = _clean_ip_value(labeled.group(2))
+            key_is_dns = "dns" in key
+            continuation = "dns" if key_is_dns else ""
+            if "physical" in key or "физическ" in key:
+                continue
+            if "ipv4" in key:
+                found = ipv4_re.search(value)
+                if found:
+                    current["ipv4"].append({"address": found.group(0)})
+                continue
+            if "ipv6" in key:
+                found = ipv6_re.search(value)
+                if found:
+                    current["ipv6"].append({"address": found.group(0)})
+                continue
+            if "mask" in key or "маска" in key:
+                found = ipv4_re.search(value)
+                if found and current["ipv4"]:
+                    current["ipv4"][-1]["mask"] = found.group(0)
+                continue
+            if "gateway" in key or "шлюз" in key:
+                continuation = "gateway"
+                for found in ipv4_re.finditer(value):
+                    if found.group(0) not in current["gateway"]:
+                        current["gateway"].append(found.group(0))
+                continue
+            if key_is_dns:
+                for pattern in (ipv4_re, ipv6_re):
+                    for found in pattern.finditer(value):
+                        server = found.group(0)
+                        if server not in current["dns_servers"]:
+                            current["dns_servers"].append(server)
+                continue
+            continue
+        # Продолжения DNS/gateway — просто indented IP на отдельной строке.
+        if continuation and line[:1].isspace():
+            value = _clean_ip_value(stripped)
+            values = [match.group(0) for match in ipv4_re.finditer(value)]
+            values.extend(match.group(0) for match in ipv6_re.finditer(value))
+            for server in values:
+                target = current["dns_servers"] if continuation == "dns" else current["gateway"]
+                if server not in target:
+                    target.append(server)
+    return adapters
+
+
+# --- elevation и аудит -------------------------------------------------------
+
+
+def _is_elevated() -> bool:
+    """True, если Windows-процесс уже запущен с админ-токеном."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
+def _effective_tier(requested: str) -> str:
+    """Применяет политику элевации к запрошенному тиру на старте процесса."""
+    tier = (requested or "diag").strip().lower()
+    if tier not in ("diag", "admin"):
+        tier = "diag"
+    if not _is_elevated():
+        return tier
+    print("WARNING: host-mcp запущен elevated; это увеличивает blast radius", file=sys.stderr)
+    if tier == "admin" and os.environ.get("HOSTMCP_ALLOW_ELEVATED") != "1":
+        print("WARNING: admin tier отклонён, degrade в diag; HOSTMCP_ALLOW_ELEVATED=1 отключает защиту", file=sys.stderr)
+        return "diag"
+    return tier
+
+
+def _audit_root() -> Path:
+    """Аудит host-mcp вне %TEMP%: TEMP не является durable и чистится host_clean_temp."""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        base = str(Path.home() / "AppData" / "Local")
+    return Path(base) / "rdm-hostmcp"
+
+
+def _audit_writable(run_dir: Path) -> bool:
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        with open(run_dir / "audit.log", "ab"):
+            pass
+        # chain — вторая половина tamper-evident формата. Пустой chain создавать
+        # нельзя (runner._audit читает его как prev), поэтому проверяем либо
+        # append существующего файла, либо возможность создать временный файл.
+        chain = run_dir / "audit.chain"
+        if chain.exists():
+            with open(chain, "ab"):
+                pass
+        else:
+            with tempfile.NamedTemporaryFile(dir=run_dir, delete=True):
+                pass
+        return True
+    except OSError:
+        return False
+
+
+def _audit_event(obj: object, run_dir: Path) -> bool:
+    """Локальная обёртка вокруг runner._audit с проверкой, что запись реально появилась.
+
+    runner._audit намеренно не бросает OSError наружу (его контракт менять нельзя),
+    поэтому host-mcp проверяет доступность файлов и смену hash-chain сам. Это не
+    даёт строгой durability-гарантии после fsync, но закрывает практический случай
+    незаписываемого каталога/файла.
+    """
+    if not _audit_writable(run_dir):
+        return False
+    log = run_dir / "audit.log"
+    chain = run_dir / "audit.chain"
+    try:
+        before_chain = chain.read_text().strip() if chain.exists() else ""
+    except OSError:
+        return False
+    _audit(obj, run_dir)
+    try:
+        # hash-chain обновляется при каждой успешной записи, включая ротацию
+        # audit.log (при ней размер может уменьшиться, поэтому одного роста мало).
+        after_chain = chain.read_text().strip() if chain.exists() else ""
+        return bool(after_chain) and after_chain != before_chain and log.exists() and log.stat().st_size > 0
+    except OSError:
+        return False
+
+
+# --- безопасное чтение файлов ------------------------------------------------
+
+
+def _has_ads(path_text: str) -> bool:
+    """Alternate Data Stream: двоеточие допустимо только как буква диска."""
+    text = path_text.replace("/", "\\")
+    if re.match(r"^[A-Za-z]:", text):
+        text = text[2:]
+    return ":" in text
+
+
+def _component_paths(path: Path) -> list[Path]:
+    """Все префиксы пути от anchor до листа — для проверки reparse points."""
+    parts = path.parts
+    if not parts:
+        return []
+    current = Path(parts[0])
+    out = [current]
+    for part in parts[1:]:
+        current = current / part
+        out.append(current)
+    return out
+
+
+def _has_reparse_component(path: Path) -> bool:
+    """Проверка symlink/junction на каждом компоненте пути.
+
+    Hardlink визуально неотличим от обычного файла и полностью не детектируется;
+    отдельная защита — отказ при st_nlink > 1 там, где Windows её сообщает.
+    """
+    try:
+        for component in _component_paths(path):
+            if os.path.isjunction(component) or os.path.islink(component):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _deny_fragments() -> tuple[str, ...]:
+    builtin = (
+        r"\.ssh", r"\.aws", r"\.gnupg", r"\.azure", r"\.kube",
+        r"\appdata\roaming\microsoft\credentials",
+        r"\appdata\local\microsoft\credentials",
+        r"\appdata\roaming\microsoft\protect",
+        r"\cookies", r"\login data", r"\web data",
+        r"\appdata\local\google\chrome\user data",
+        r"\appdata\roaming\mozilla\firefox",
+        "\\.git\\", r"\.env",
+    )
+    extra = tuple(
+        fragment.lower().replace("/", "\\")
+        for fragment in (os.environ.get("HOSTMCP_DENY_MOUNTS") or "").split(":")
+        if fragment
+    )
+    return builtin + extra
+
+
+def _is_denied_path(resolved: Path) -> bool:
+    lowered = os.path.normcase(str(resolved)).replace("/", "\\")
+    is_file_secret = lowered.endswith((".pem", ".key", ".pfx", ".p12", ".kdbx", ".ppk", "id_rsa", "id_ed25519"))
+    return is_file_secret or any(fragment in lowered + "\\" for fragment in _deny_fragments()) or lowered.endswith(r"\.env")
+
+
+def _allowed_file_roots() -> tuple[Path, ...]:
+    """Узкий default-deny allowlist host_file_read."""
+    temp = Path(tempfile.gettempdir()).resolve()
+    roots = [
+        (Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "drivers" / "etc").resolve(),
+        temp / "rdm-hostmcp",
+        temp / "rdm-runner",
+    ]
+    project = (os.environ.get("HOSTMCP_PROJECT_DIR") or "").strip()
+    if project:
+        roots.append(Path(project).resolve())
+    return tuple(roots)
+
+
+def _file_read_allowed(resolved: Path) -> bool:
+    temp = Path(tempfile.gettempdir()).resolve()
+    audit_roots = (temp / "rdm-hostmcp", temp / "rdm-runner")
+    if any(_inside(resolved, root) for root in audit_roots):
+        # Инфраструктурные audit-артефакты read-only; произвольные файлы в этих
+        # каталогах не считаются разрешёнными только из-за расположения.
+        return resolved.name.lower() in {"audit.log", "audit.log.1", "audit.chain"}
+    fixed = [root for root in _allowed_file_roots() if root not in audit_roots]
+    return any(_inside(resolved, root) for root in fixed)
+
+
+def _read_file_secure(raw_path: str, limit: int) -> dict:
+    """Валидация + единственное открытие файла с post-open проверкой identity."""
+    raw = (raw_path or "").strip()
+    if not raw or chr(0) in raw:
+        raise ValueError("path: пустой или некорректный")
+    if _has_ads(raw):
+        raise ValueError("path: alternate data streams запрещены")
+    target = Path(raw)
+    if not target.is_absolute() and not target.drive:
+        raise ValueError("path: нужен абсолютный путь")
+
+    absolute = Path(os.path.abspath(str(target)))
+    if _has_reparse_component(absolute):
+        raise ValueError("path: symlink/junction в компонентах пути запрещены")
+    resolved = target.resolve()
+    if _has_reparse_component(resolved):
+        raise ValueError("path: symlink/junction в каноническом пути запрещены")
+    if _is_denied_path(resolved):
+        raise ValueError("path: секретная зона или deny-mount, чтение отклонено политикой")
+    if not _file_read_allowed(resolved):
+        raise ValueError(
+            "path: вне разрешённых корней (Windows drivers/etc, HOSTMCP_PROJECT_DIR, "
+            "rdm audit logs в TEMP)"
+        )
+
+    try:
+        pre_stat = resolved.stat()
+    except FileNotFoundError:
+        return {"error": f"файл не найден: {resolved}"}
+    except PermissionError:
+        return {"error": f"нет доступа (нужны права): {resolved}"}
+    except OSError as error:
+        return {"error": f"{type(error).__name__}: {error}"}
+    if getattr(pre_stat, "st_nlink", 1) > 1:
+        raise ValueError("path: hardlink count > 1, чтение отклонено")
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    fd = None
+    try:
+        fd = os.open(resolved, flags)
+        opened = os.fstat(fd)
+        if getattr(opened, "st_nlink", 1) > 1:
+            raise ValueError("path: hardlink count > 1, чтение отклонено")
+        # Прагматичная TOCTOU-проверка без ctypes: объект, который реально открыт,
+        # обязан остаться тем же device+inode, что и freshly-resolved путь.
+        post_path = target.resolve()
+        post_stat = post_path.stat()
+        identity = (opened.st_dev, opened.st_ino)
+        if identity != (post_stat.st_dev, post_stat.st_ino) or identity != (pre_stat.st_dev, pre_stat.st_ino):
+            raise ValueError("path: файл изменился во время открытия (TOCTOU), отказ")
+        if post_path != resolved or _has_reparse_component(post_path) or _is_denied_path(post_path):
+            raise ValueError("path: файл изменился во время открытия (TOCTOU), отказ")
+        chunks: list[bytes] = []
+        remaining = limit + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)[:limit]
+    except FileNotFoundError:
+        return {"error": f"файл не найден: {resolved}"}
+    except PermissionError:
+        return {"error": f"нет доступа (нужны права): {resolved}"}
+    except OSError as error:
+        return {"error": f"{type(error).__name__}: {error}"}
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+    size = post_stat.st_size
+    return {
+        "path": str(resolved),
+        "size_bytes": size,
+        "truncated": size > limit,
+        "text": redact_text(_decode(data)),
+    }
+
+
+# --- очистка TEMP ------------------------------------------------------------
+
+
+def _path_has_reparse(path: Path) -> bool:
+    return _has_reparse_component(path)
+
+
+_SCAN_CAP = 20000
+
+
+def _clean_temp_tree(root: Path, days: int, dry: bool) -> dict:
+    """Обход TEMP без спуска в junction/symlink и без инфраструктуры rdm-*.
+
+    Глубина обхода ограничена 4 уровнями, суммарное число осмотренных файлов —
+    _SCAN_CAP: лимиты честно репортятся (scan_limit_hit/skipped_by_cap), а не
+    молча прячут хвост, как раньше делал срез filenames[:4000]."""
+    original_root = Path(os.path.abspath(str(root)))
+    if _path_has_reparse(original_root):
+        raise ValueError("temp root: symlink/junction в компонентах пути запрещены")
+    root = original_root.resolve()
+    cutoff = time.time() - days * 86400
+    scanned = matched = deleted = errors = skipped_locked = skipped_by_cap = 0
+    bytes_relevant = 0
+    scan_limit_hit = False
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        try:
+            relative = current.relative_to(root)
+        except ValueError:
+            dirnames[:] = []
+            continue
+        depth = len(relative.parts)
+        if depth > 4 or _path_has_reparse(current):
+            dirnames[:] = []
+            continue
+
+        keep_dirs = []
+        for dirname in dirnames:
+            candidate = current / dirname
+            top_level_infra = depth == 0 and dirname.lower().startswith("rdm-")
+            if top_level_infra or os.path.isjunction(candidate) or os.path.islink(candidate):
+                continue
+            keep_dirs.append(dirname)
+        dirnames[:] = keep_dirs
+
+        for filename in filenames:
+            if scanned >= _SCAN_CAP:
+                scan_limit_hit = True
+                skipped_by_cap += 1
+                continue
+            if depth == 0 and filename.lower().startswith("rdm-"):
+                continue
+            scanned += 1
+            path = current / filename
+            try:
+                st = path.lstat()
+                if st.st_mtime > cutoff or not path.is_file() or path.is_symlink() or os.path.isjunction(path):
+                    continue
+                matched += 1
+                if dry:
+                    bytes_relevant += st.st_size
+                else:
+                    try:
+                        path.unlink()
+                        deleted += 1
+                        bytes_relevant += st.st_size
+                    except OSError:
+                        skipped_locked += 1
+            except OSError:
+                errors += 1
+        if scan_limit_hit:
+            break
+    result = {
+        "temp_root": str(root),
+        "older_than_days": days,
+        "dry_run": dry,
+        "files_scanned": scanned,
+        "bytes_total": bytes_relevant,
+        "mb": round(bytes_relevant / 1048576, 1),
+        "locked_or_busy": skipped_locked,
+        "errors": errors,
+        "scan_limit_hit": scan_limit_hit,
+        "skipped_by_cap": skipped_by_cap,
+        "truncated": scan_limit_hit,
+    }
+    if dry:
+        result["files_matched"] = matched
+    else:
+        result["files_deleted"] = deleted
+    return result
+
+
+# --- MCP server ---------------------------------------------------------------
+
+
 def make_server(tier: str) -> MCPServer:
     mcp = MCPServer("devbox-host")
-    run_dir = Path(os.environ.get("TEMP", tempfile.gettempdir())) / "rdm-hostmcp"
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = _audit_root()
+    audit_ready = _audit_event({"tool": "host-mcp", "kind": "startup"}, run_dir)
+    if not audit_ready:
+        print(f"WARNING: audit directory is not writable: {run_dir}", file=sys.stderr)
 
     def audited(tool: str, args: dict, fn):
-        _audit({"tool": tool, "args": {k: str(v)[:200] for k, v in args.items()}}, run_dir)
+        mutating = tool in _MUTATING_TOOLS
+        start_event = {
+            "tool": tool,
+            "kind": "start",
+            "args": {k: redact_text(str(v)[:200]) for k, v in args.items()},
+        }
+        started = time.monotonic()
+        if mutating and not _audit_event(start_event, run_dir):
+            return _json_result({"error": "audit unavailable: mutating tool refused"})
+        if not mutating:
+            _audit_event(start_event, run_dir)
+
+        exit_kind = "ok"
         try:
-            result = fn()
+            if mutating:
+                # Только одна host-мутация за раз: сериализация снижает шанс
+                # гонок winget/sc/clean между параллельными MCP-вызовами.
+                with _MUTATION_LOCK:
+                    result = fn()
+            else:
+                result = fn()
         except ValueError as error:
-            _audit({"tool": tool, "error": str(error)[:300]}, run_dir)
-            return _json_result({"error": str(error)})
+            exit_kind = "validation_error"
+            result = {"error": str(error)}
+        except Exception as error:  # backend не должен ронять MCP-сессию
+            exit_kind = "error"
+            result = {"error": f"{type(error).__name__}: {error}"}
+        if exit_kind == "ok" and isinstance(result, dict) and result.get("error"):
+            exit_kind = "error"
+        duration_ms = int((time.monotonic() - started) * 1000)
+        _audit_event(
+            {"tool": tool, "kind": "completion", "exit_kind": exit_kind, "duration_ms": duration_ms},
+            run_dir,
+        )
         return _json_result(result)
 
     # --- tier diag: read-only -------------------------------------------
@@ -204,28 +853,118 @@ def make_server(tier: str) -> MCPServer:
 
     @mcp.tool()
     def host_net_summary() -> str:
-        """Сеть машины: адаптеры, IP/DNS, системный прокси. Read-only."""
+        """Сеть машины в минимальном виде: per-adapter IPv4/IPv6/mask/gateway/DNS
+        и системный прокси. MAC-адреса не возвращаются; userinfo в PAC URL вырезается."""
         def go():
-            adapters = _ps(
-                "Get-NetAdapter -ErrorAction SilentlyContinue | "
-                "Select-Object Name, InterfaceDescription, Status, LinkSpeed | ConvertTo-Json"
+            # Get-NetIPConfiguration на части машин подолгу опрашивает сетевой
+            # стек; узкие cmdlets дают тот же минимум заметно быстрее.
+            adapters_result = _ps(
+                "[pscustomobject]@{"
+                " adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Select-Object Name, Status);"
+                " addresses = @(Get-NetIPAddress -ErrorAction SilentlyContinue |"
+                " Select-Object InterfaceAlias, AddressFamily, IPAddress, PrefixLength);"
+                " routes = @(Get-NetRoute -ErrorAction SilentlyContinue |"
+                " Where-Object {$_.DestinationPrefix -in @('0.0.0.0/0','::/0')} |"
+                " Select-Object InterfaceAlias, NextHop, DestinationPrefix);"
+                " dns = @(Get-DnsClientServerAddress -ErrorAction SilentlyContinue |"
+                " Select-Object InterfaceAlias, ServerAddresses);"
+                "} | ConvertTo-Json -Depth 5",
+                timeout=20,
             )
-            ipcfg = _run(["ipconfig", "/all"], timeout=15) if sys.platform == "win32" else _run(["ip", "addr"], timeout=15)
-            proxy = _ps(
+            proxy_result = _ps(
                 "Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'"
                 " -ErrorAction SilentlyContinue | "
                 "Select-Object ProxyEnable, ProxyServer, AutoConfigURL | ConvertTo-Json"
             )
-            return {"adapters": adapters, "ipconfig": ipcfg, "proxy": proxy}
+            proxy = _loads_ps_json(proxy_result)
+            if isinstance(proxy, dict):
+                # PAC URL может содержать userinfo; креды прокси не покидают машину.
+                for key in ("AutoConfigURL", "ProxyServer"):
+                    value = proxy.get(key)
+                    if isinstance(value, str):
+                        proxy[key] = re.sub(r"(https?://)[^/@\s]+@", r"\1", value, flags=re.I)
+            netdata = _loads_ps_json(adapters_result)
+            adapters = []
+            if isinstance(netdata, list):
+                # Совместимость с простым JSON-ответом уже собранных адаптеров
+                # (и с unit-fake'ами): нормализуем только mask/MAC ниже.
+                adapters = netdata
+            elif isinstance(netdata, dict):
+                addresses = _as_list(netdata.get("addresses"))
+                routes = _as_list(netdata.get("routes"))
+                dns_rows = _as_list(netdata.get("dns"))
+                for row in _as_list(netdata.get("adapters")):
+                    if not isinstance(row, dict):
+                        continue
+                    name = row.get("Name")
+                    if not name:
+                        continue
+                    ipv4 = []
+                    ipv6 = []
+                    for address in addresses:
+                        if not isinstance(address, dict) or address.get("InterfaceAlias") != name:
+                            continue
+                        family = str(address.get("AddressFamily", "")).lower()
+                        item = {
+                            "address": address.get("IPAddress"),
+                            "prefix_length": address.get("PrefixLength"),
+                        }
+                        if family in ("2", "ipv4"):
+                            mask = _ipv4_mask(item["prefix_length"])
+                            if mask:
+                                item["mask"] = mask
+                            ipv4.append(item)
+                        elif family in ("23", "ipv6"):
+                            ipv6.append(item)
+                    gateway = []
+                    for route in routes:
+                        if isinstance(route, dict) and route.get("InterfaceAlias") == name and route.get("NextHop"):
+                            if route["NextHop"] not in gateway:
+                                gateway.append(route["NextHop"])
+                    dns_servers = []
+                    for dns_row in dns_rows:
+                        if not isinstance(dns_row, dict) or dns_row.get("InterfaceAlias") != name:
+                            continue
+                        for server in _as_list(dns_row.get("ServerAddresses")):
+                            if server and server not in dns_servers:
+                                dns_servers.append(server)
+                    adapters.append({
+                        "name": name,
+                        "status": str(row.get("Status") or ""),
+                        "ipv4": ipv4,
+                        "ipv6": ipv6,
+                        "gateway": gateway,
+                        "dns_servers": dns_servers,
+                    })
+            if not adapters and sys.platform == "win32":
+                # Fallback для машин без Net* cmdlets: ipconfig вызывается только
+                # по абсолютному System32-пути, raw-output в результат не попадает.
+                ipconfig = _run([_system32_exe("ipconfig.exe"), "/all"], timeout=15)
+                if ipconfig.get("exit_code") == 0:
+                    adapters = _parse_ipconfig_all(ipconfig.get("stdout") or "")
+            adapters = _strip_mac_fields(adapters)
+            for adapter in adapters:
+                if not isinstance(adapter, dict):
+                    continue
+                for address in _as_list(adapter.get("ipv4")):
+                    if isinstance(address, dict) and "mask" not in address:
+                        mask = _ipv4_mask(address.get("prefix_length"))
+                        if mask:
+                            address["mask"] = mask
+            return {
+                "adapters": adapters,
+                "proxy": proxy if proxy is not None else {"error": proxy_result.get("stderr") or "unavailable"},
+                "note": "raw ipconfig /all не возвращается; физические адреса исключены",
+            }
         return audited("host_net_summary", {}, go)
 
     @mcp.tool()
     def host_net_test(target: str, count: str = "4") -> str:
-        """Проверка связности: ping + DNS-resolve цели (hostname или IP)."""
+        """Проверка связности: ping + DNS-resolve цели (hostname или IPv4; IPv6-литералы не поддерживаются валидацией)."""
         def go():
             host = _validate(_HOSTNAME_RE, target or "", "target")
             n = _clamp_int(count, 1, 10, 4)
-            ping = _run(["ping", "-n", str(n), host], timeout=5 + n * 5)
+            ping = _run([_system32_exe("ping.exe"), "-n", str(n), host], timeout=5 + n * 5)
             dns = _ps(
                 f"Resolve-DnsName {_psq(host)} -ErrorAction SilentlyContinue | "
                 "Select-Object -First 8 Name, Type, IPAddress, NameHost | ConvertTo-Json",
@@ -238,7 +977,7 @@ def make_server(tier: str) -> MCPServer:
     def host_net_listeners() -> str:
         """Listening TCP-порты машины (netstat), сгруппировано по порту."""
         def go():
-            result = _run(["netstat", "-ano", "-p", "tcp"], timeout=15)
+            result = _run([_system32_exe("netstat.exe"), "-ano", "-p", "tcp"], timeout=15)
             listeners: dict[str, list[str]] = {}
             for line in (result.get("stdout") or "").splitlines():
                 parts = line.split()
@@ -254,62 +993,13 @@ def make_server(tier: str) -> MCPServer:
 
     @mcp.tool()
     def host_file_read(path: str, max_bytes: str = "32768") -> str:
-        """Чтение текстового файла с хоста. Только внутри allowlist-корней
-        (системные журналы/конфиги), секретные зоны отклонены всегда."""
+        """Чтение текстового файла с хоста. Разрешены только: Windows\\System32\\drivers\\etc,
+        активный проект из env HOSTMCP_PROJECT_DIR (с deny-правилами) и audit.log/audit.chain
+        в %TEMP%\\rdm-hostmcp / %TEMP%\\rdm-runner. Секретные зоны, ADS, symlink/junction
+        и hardlink count > 1 отклоняются всегда, включая разрешённые корни."""
         def go():
             limit = _clamp_int(max_bytes, 256, 262144, 32768)
-            raw = (path or "").strip()
-            if not raw or chr(0) in raw:
-                raise ValueError("path: пустой или некорректный")
-            target = Path(raw)
-            if not target.is_absolute() and not target.drive:
-                raise ValueError("path: нужен абсолютный путь")
-            resolved = target.resolve()
-            denied_fragments = (
-                r"\.ssh", r"\.aws", r"\.gnupg", r"\.azure", r"\.kube",
-                r"\appdata\roaming\microsoft\credentials",
-                r"\appdata\local\microsoft\credentials",
-                r"\appdata\roaming\microsoft\protect",
-                r"\cookies", r"\login data", r"\web data",
-                r"\appdata\local\google\chrome\user data",
-                r"\appdata\roaming\mozilla\firefox",
-                "\\.git\\", r"\.env",
-            )
-            lowered = str(resolved).lower().replace("/", "\\")
-            is_file_secret = lowered.endswith((".pem", ".key", ".pfx", ".p12", ".kdbx", ".ppk", "id_rsa", "id_ed25519"))
-            if is_file_secret or any(fragment in lowered + "\\" for fragment in denied_fragments) or lowered.endswith(r"\.env"):
-                raise ValueError("path: секретная зона, чтение отклонено политикой")
-            home = Path.home()
-            temp = Path(tempfile.gettempdir())
-            allowed_roots = (
-                Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32" / "drivers" / "etc",
-                temp,
-                Path(os.environ.get("ProgramData", "C:/ProgramData")),
-                home / ".devbox",
-                home / "AppData" / "Local" / "stitch-workspaces",
-            )
-            project = os.environ.get("PROJECT_DIR") or ""
-            roots = list(allowed_roots) + ([Path(project)] if project else [])
-            if not any(_inside(resolved, root) for root in roots):
-                raise ValueError(
-                    "path: вне разрешённых корней (drivers/etc, TEMP, ProgramData, "
-                    ".devbox, stitch-workspaces, PROJECT_DIR)"
-                )
-            try:
-                size = resolved.stat().st_size
-                data = resolved.read_bytes()[:limit]
-            except FileNotFoundError:
-                return {"error": f"файл не найден: {resolved}"}
-            except PermissionError:
-                return {"error": f"нет доступа (нужны права): {resolved}"}
-            except OSError as error:
-                return {"error": f"{type(error).__name__}: {error}"}
-            return {
-                "path": str(resolved),
-                "size_bytes": size,
-                "truncated": size > limit,
-                "text": redact_text(_decode(data)),
-            }
+            return _read_file_secure(path, limit)
         return audited("host_file_read", {"path": path}, go)
 
     if tier != "admin":
@@ -321,6 +1011,7 @@ def make_server(tier: str) -> MCPServer:
         pid = _validate(_PACKAGE_ID_RE, package_id or "", "package_id")
         argv = [
             "winget", action, "--exact", "--id", pid,
+            "--source", "winget",
             "--accept-source-agreements", "--accept-package-agreements",
             "--disable-interactivity",
         ]
@@ -330,94 +1021,66 @@ def make_server(tier: str) -> MCPServer:
 
     @mcp.tool()
     def host_package_search(query: str) -> str:
-        """Поиск пакета в winget по строке (до 80 символов)."""
+        """Поиск пакета в официальном source winget (msstore не используется)."""
         def go():
             q = _validate(_QUERY_RE, (query or "").strip(), "query")
             return _run(
-                ["winget", "search", q, "--accept-source-agreements", "--disable-interactivity"],
+                [
+                    "winget", "search", q,
+                    "--source", "winget",
+                    "--accept-source-agreements", "--disable-interactivity",
+                ],
                 timeout=60,
             )
         return audited("host_package_search", {"query": query}, go)
 
     @mcp.tool()
     def host_package_install(package_id: str, version: str = "") -> str:
-        """Установка пакета winget по точному id (Publisher.App). Может занять
-        минуты; при необходимости admin-прав у оператора появится окно UAC."""
+        """Установка пакета winget по точному id (Publisher.App) из официального source.
+        Workflow: сначала вызови host_package_search, если пользователь не дал exact id.
+        Установка запускает installer code — admin tier считать shell-equivalent; может
+        появиться UAC на машине оператора. Таймаут не retry'ить автоматически."""
         def go():
             return _winget("install", package_id, version)
         return audited("host_package_install", {"package_id": package_id, "version": version}, go)
 
     @mcp.tool()
     def host_package_remove(package_id: str) -> str:
-        """Удаление пакета winget по точному id (Publisher.App)."""
+        """Удаление пакета winget по точному id из официального source. Может запустить
+        uninstaller code — admin tier считать shell-equivalent."""
         def go():
             return _winget("uninstall", package_id)
         return audited("host_package_remove", {"package_id": package_id}, go)
 
     @mcp.tool()
     def host_clean_temp(older_than_days: str = "1", dry_run: str = "true") -> str:
-        """Очистка %TEMP% текущего пользователя: файлы старше N дней.
-        dry_run=true (дефолт) — только отчёт, что было бы удалено."""
+        """Очистка %TEMP% текущего пользователя: файлы старше N дней, минимум 1 день.
+        Обязательный workflow: всегда сначала dry_run=true, сообщить пользователю результат
+        и только после его подтверждения вызывать dry_run=false. Junction/symlink не
+        travers'ятся, инфраструктура %TEMP%\\rdm-* не трогается никогда."""
         def go():
-            days = _clamp_int(older_than_days, 0, 365, 1)
+            days = _clamp_int(older_than_days, 1, 365, 1)
             dry = (dry_run or "true").strip().lower() != "false"
             root = Path(tempfile.gettempdir()).resolve()
-            cutoff = time.time() - days * 86400
-            scanned = deleted = errors = 0
-            bytes_total = bytes_deleted = 0
-            skipped_locked = 0
-            for dirpath, dirnames, filenames in os.walk(root):
-                depth = len(Path(dirpath).relative_to(root).parts)
-                if depth > 4:
-                    dirnames[:] = []
-                    continue
-                for filename in filenames[:4000]:
-                    scanned += 1
-                    path = Path(dirpath) / filename
-                    try:
-                        st = path.lstat()
-                        if st.st_mtime > cutoff or not path.is_file() or path.is_symlink():
-                            continue
-                        bytes_total += st.st_size
-                        if dry:
-                            deleted += 1
-                            bytes_deleted += st.st_size
-                            continue
-                        try:
-                            path.unlink()
-                            deleted += 1
-                            bytes_deleted += st.st_size
-                        except OSError:
-                            skipped_locked += 1
-                    except OSError:
-                        errors += 1
-                if scanned >= 20000:
-                    break
-            return {
-                "temp_root": str(root),
-                "older_than_days": days,
-                "dry_run": dry,
-                "files_scanned": scanned,
-                "files_matched" if dry else "files_deleted": deleted,
-                "mb": round(bytes_deleted / 1048576, 1),
-                "locked_or_busy": skipped_locked,
-                "errors": errors,
-            }
+            return _clean_temp_tree(root, days, dry)
         return audited("host_clean_temp", {"older_than_days": older_than_days, "dry_run": dry_run}, go)
 
     @mcp.tool()
     def host_service_control(name: str, action: str) -> str:
         """Управление службой Windows: action start|stop|restart. Часто требует
-        admin-прав — ошибка возвращается честно."""
+        admin-прав — ошибка возвращается честно. Критические security/system-службы
+        (WinDefend, EventLog, VSS и др.) отклоняются denylist'ом."""
         def go():
             svc = _validate(re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._\-]{0,60}$"), name or "", "name")
+            if svc.strip().lower() in _CRITICAL_SERVICES:
+                raise ValueError("name: критическая служба, управление запрещено политикой")
             act = (action or "").strip().lower()
             if act not in ("start", "stop", "restart"):
                 raise ValueError("action: start|stop|restart")
             results = []
             steps = ["stop", "start"] if act == "restart" else [act]
             for step in steps:
-                results.append({step: _run(["sc.exe", step, svc], timeout=30)})
+                results.append({step: _run([_system32_exe("sc.exe"), step, svc], timeout=30)})
                 if step == "stop" and act == "restart":
                     time.sleep(1.0)
             return {"service": svc, "results": results}
@@ -437,17 +1100,28 @@ def _transport_security(port: int):
 
 
 def main() -> None:
-    tier = (os.environ.get("HOSTMCP_TIER") or "diag").strip().lower()
-    if tier not in ("diag", "admin"):
-        tier = "diag"
+    token = (os.environ.get("HOSTMCP_TOKEN") or "").strip()
+    if not token:
+        print("HOSTMCP_TOKEN is required; refusing to start host-mcp", file=sys.stderr)
+        raise SystemExit(2)
+    tier = _effective_tier(os.environ.get("HOSTMCP_TIER") or "diag")
     port = int(os.environ.get("MCP_HTTP_PORT", "8802"))
     mcp = make_server(tier)
-    mcp.run(
-        transport="streamable-http",
-        host="127.0.0.1",
-        port=port,
-        transport_security=_transport_security(port),
-    )
+
+    # Не mcp.run: нужно обернуть Starlette app bearer-мидлварью до uvicorn.
+    import anyio
+    import uvicorn
+
+    async def serve() -> None:
+        config = uvicorn.Config(
+            build_http_app(mcp, port, token),
+            host="127.0.0.1",
+            port=port,
+            log_level=mcp.settings.log_level.lower(),
+        )
+        await uvicorn.Server(config).serve()
+
+    anyio.run(serve)
 
 
 if __name__ == "__main__":

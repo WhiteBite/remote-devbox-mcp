@@ -126,3 +126,24 @@ def test_tunnel_alive_accepts_any_http_response(monkeypatch):
     monkeypatch.setattr(netprobe, "probe_http", lambda url, token, timeout=10.0: 404)
 
     assert netprobe.tunnel_alive("https://live.loca.lt", "t") is True
+
+
+def test_probe_http_uses_direct_opener_without_system_proxy() -> None:
+    """Системный прокси Windows не должен участвовать в loopback-пробах."""
+    import urllib.request
+
+    from rdm import netprobe
+
+    # ProxyHandler({}) вытесняет дефолтный (системный) и сам не регистрирует
+    # ни одной схемы — в цепочке opener нет активного ProxyHandler вообще.
+    assert not any(isinstance(h, urllib.request.ProxyHandler) for h in netprobe._DIRECT_OPENER.handlers)
+
+
+def test_tunnel_alive_proxy_codes_are_dead(monkeypatch) -> None:
+    from rdm import netprobe
+
+    for code in (403, 407, 502, 530, 0):
+        monkeypatch.setattr(netprobe, "probe_http", lambda url, token, timeout, _c=code: _c)
+        assert netprobe.tunnel_alive("https://x.example", "t") is False
+    monkeypatch.setattr(netprobe, "probe_http", lambda url, token, timeout: 404)
+    assert netprobe.tunnel_alive("https://x.example", "t") is True

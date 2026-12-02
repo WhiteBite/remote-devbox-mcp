@@ -430,3 +430,48 @@ def test_validate_rejects_bearer_service_http_port_on_cockpit(tmp_path):
     )
 
     assert any("совпадает с cockpit" in problem for problem in problems)
+
+def _hostmcp_errors(profile):
+    return [p for p in profiles.validate(profile) if p.startswith("R43") or p.startswith("R45")]
+
+
+def test_hostmcp_port_upper_bound_65534(tmp_path):
+    """bearer-сервис занимает пару портов — 65535 не оставляет места backend'у."""
+    bad = _valid(tmp_path, host_access="diag", host_mcp_port=65535)
+    assert any("R43" in p for p in _hostmcp_errors(bad))
+    ok = _valid(tmp_path, host_access="diag", host_mcp_port=65534)
+    assert not _hostmcp_errors(ok)
+    zero = _valid(tmp_path, host_access="diag", host_mcp_port=0)
+    assert any("R43" in p for p in _hostmcp_errors(zero))
+
+
+def test_hostmcp_pair_collision_matrix(tmp_path):
+    from rdm.ports import COCKPIT_PORT, DEFAULT_GATEWAY_PORT
+
+    base = dict(host_access="diag")
+    # мост 8787/8788
+    for port in (8787, 8788, 8786):
+        problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=port, **base))
+        assert any("R45" in p for p in problems), port
+    # cockpit
+    problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=COCKPIT_PORT - 1, **base))
+    assert any("R45" in p for p in problems)
+    # runner-пара
+    runner = dict(runner_commands=(), runner_port=9000)
+    problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=9001, **{**base, **runner}))
+    assert any("R45" in p for p in problems)
+    # gateway-пара при exposed_mcps
+    exposed = dict(exposed_mcps=(ExposedMcp(name="web"),))
+    problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=DEFAULT_GATEWAY_PORT, **{**base, **exposed}))
+    assert any("R45" in p for p in problems)
+    # HostService и его bearer-backend +1
+    services = dict(host_services=(HostService(port=9100, auth="bearer", cmd="python x.py"),))
+    for port in (9100, 9101):
+        problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=port, **{**base, **services}))
+        assert any("R45" in p for p in problems), port
+    # свободный порт — чисто
+    clean = _valid(tmp_path, host_mcp_port=19200, **base)
+    assert not _hostmcp_errors(clean)
+    # host_access=off — коллизии не проверяются
+    off = _valid(tmp_path, host_access="off", host_mcp_port=None)
+    assert not _hostmcp_errors(off)

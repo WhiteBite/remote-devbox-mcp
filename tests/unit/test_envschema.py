@@ -50,6 +50,7 @@ def test_entries_cover_every_registered_key() -> None:
         "TUNNEL_TAIL",
         "MCP_BEARER_TOKEN",
         "MCP_PUBLIC_TOKEN",
+        "HOSTMCP_TOKEN",
         "INGRESS_TOKEN",
         "GATEWAY_TOKEN",
     }

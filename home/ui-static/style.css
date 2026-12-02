@@ -596,6 +596,39 @@ kbd {
   background: var(--idle-soft);
 }
 
+.tile--host-access {
+  --tile-accent: var(--host-access-color, var(--idle));
+}
+
+.tier-badge {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  padding: var(--sp-1) var(--sp-3);
+  border-radius: var(--r-sm);
+  font-family: var(--font-mono);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  letter-spacing: var(--ls-wide);
+  text-transform: lowercase;
+  border: 1px solid currentColor;
+}
+
+.tier-badge.off {
+  color: var(--idle);
+  background: var(--idle-soft);
+}
+
+.tier-badge.diag {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.tier-badge.admin {
+  color: var(--err);
+  background: var(--err-soft);
+}
+
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -896,6 +929,11 @@ kbd {
 .log-src.runner {
   color: var(--ok);
   background: var(--ok-soft);
+}
+
+.log-src.hostmcp {
+  color: var(--err);
+  background: var(--err-soft);
 }
 
 .log-file {

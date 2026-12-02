@@ -1,9 +1,12 @@
+import sys
+
 from rdm.ports import (
     DEFAULT_GATEWAY_PORT,
     DEFAULT_RUNNER_PORT,
     compute_port_policy,
     is_port_allowed,
     with_gateway_service,
+    with_hostmcp_service,
     with_runner_service,
 )
 from rdm.profiles import ExposedMcp, HostService, Profile, RunnerCommand
@@ -158,3 +161,16 @@ def test_policy_gateway_service_composes_with_runner_service():
     policy = compute_port_policy(with_gateway_service(with_runner_service(profile)))
 
     assert policy.self_authed == (8787, 8792, 8794, 8796)
+
+
+def test_source_mode_runner_and_hostmcp_use_current_python_executable():
+    runner = with_runner_service(_profile()).host_services[-1]
+    hostmcp = with_hostmcp_service(_profile(host_access="diag")).host_services[-1]
+    gateway = with_gateway_service(_profile(exposed_mcps=(ExposedMcp(name="websearch"),))).host_services[-1]
+
+    assert runner.cmd.startswith(f'"{sys.executable}" ')
+    assert "host/runner-mcp.py" in runner.cmd
+    assert hostmcp.cmd.startswith(f'"{sys.executable}" ')
+    assert "host/host-mcp.py" in hostmcp.cmd
+    assert gateway.cmd.startswith(f'"{sys.executable}" ')
+    assert "-m rdm.gateway" in gateway.cmd

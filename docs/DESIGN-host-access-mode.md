@@ -1,6 +1,7 @@
 # DESIGN: Host-access mode — агент на хосте без контейнерной изоляции
 
-Статус: черновик архитектуры (pre-implementation).
+Статус: частично реализовано (см. §8 — он отражает фактическое состояние;
+разделы 1–7 — исходный замысел, местами расходится с реализацией).
 Автор: дизайн-сессия 2026-12-02.
 
 ## 1. Постановка
@@ -40,6 +41,13 @@ toolbox-контейнера, выход за `/workspace` отвергаетс�
 
 Поле профиля: `agent_surface: auto | sandbox | host | hybrid`
 (дефолт `auto`).
+
+> **Статус: НЕ реализовано.** Лестница `agent_surface` осталась идеей —
+> в коде её нет. Реализовано вместо неё: поле `host_access: off|diag|admin`
+> (аддитивная поверхность поверх обычного стека, без переключения рантайма)
+> и независимый `RUNTIME=host` в `.env` (degraded-режим моста без контейнера,
+> см. home/README.md §15). Это разные механизмы: `host_access` — про машину
+> оператора, `RUNTIME=host` — про то, где исполняется bash проекта.
 
 ### Правило `auto`
 
@@ -220,29 +228,50 @@ Auto-детект docker: одна быстрая проверка daemon-pipe �
    (`windows.py`/`linux.py`/`darwin.py` реализации одной операции);
    сетевые пробы почти общие, службы/журналы/пакеты платформенные.
 
-## 8. Статус реализации
+## 8. Статус реализации (фактическое состояние)
 
-Этап 2a (host-mcp v1) реализован 2026-12-02:
+Реализовано (host-mcp v1 + UX/docs/cockpit-волна):
 
 - `home/rdm/hostmcp/__main__.py` — MCP-сервер, тиры diag/admin из HOSTMCP_TIER;
   diag: system_info, disk_usage, processes, services, net_summary, net_test,
-  net_listeners; admin: package_search/install/remove (winget), clean_temp
-  (dry-run по умолчанию), service_control (sc.exe);
+  net_listeners, **file_read** (чтение файлов реализовано — корректируя
+  исходный план «file-read в следующих этапах»); admin:
+  package_search/install/remove (winget), clean_temp (dry-run по умолчанию),
+  service_control (sc.exe);
 - профиль: `host_access: off|diag|admin` (дефолт off), `host_mcp_port`
-  (дефолт 8801), валидация R42/R43;
+  (дефолт 8801), валидация R42/R43. Поле называется **`host_access`, а не
+  `agent_surface`** — лестница agent_surface (sandbox/host/hybrid) из §2
+  НЕ реализована и остаётся идеей;
 - wiring: `ports.with_hostmcp_service` добавляет bearer host-service,
   порт self-authed и protected; cli `_with_runner` прокидывает HOSTMCP_TIER;
   frozen-режим — подкоманда `hostmcp` в `_embedded`;
-- манифест и handoff (AGENTS.md агента) рекламируют host_access с tier,
-  endpoint и полным списком тулов + предупреждением об отсутствии изоляции;
-- аудит каждого вызова в `%TEMP%dm-hostmcpudit.log` (hash-chain,
-  формат runner), redact секретов в выводе;
+- авторизация — **отдельный токен `HOSTMCP_TOKEN`** (bearer, независимый от
+  umbrella `HOST_TOKEN` раннера/host-сервисов), ротируется вместе с
+  остальными; enable-flow — команда плагина `host_access_enable` + поле
+  профиля, disable/kill-switch — `host_access` обратно в `off` (plugin
+  kill-switch `host_access_kill` гасит процесс сессионно);
+- манифест (секция `host_access`, token=HOSTMCP_TOKEN) и handoff
+  (AGENTS.md агента + chat_block строки `HOST_MCP_URL`/`HOSTMCP_TOKEN`)
+  рекламируют tier, endpoint, список тулов и предупреждение об отсутствии
+  изоляции; `connection_payload` несёт endpoint `host-access`;
+- cockpit: плитка host-access в hero (tier-бейдж off/diag/admin, живость),
+  секция host_access в structured-представлении манифеста, источник логов
+  `hostmcp` в log river;
+- аудит каждого вызова (hash-chain, формат runner), redact секретов:
+  путь **переезжает** из `%TEMP%dm-hostmcpudit.log` в
+  `%LOCALAPPDATA%dm-hostmcpudit.log`; cockpit читает оба (LOCALAPPDATA
+  приоритетно, TEMP — фолбэк для старых логов);
+- агент-facing документация: ARENA.md §8, SKILL.md (host-access rules),
+  arena/AGENT_INSTRUCTIONS.md §1.5 + таблица ошибок (UAC-таймаут, winget
+  missing, bad gateway на /p/8801);
 - тесты: `tests/unit/test_hostmcp.py` — tier split, инъекции валидации,
   wiring, манифест/handoff.
 
-Не сделано / следующие этапы: cockpit UI-индикатор surface и тира,
-kill-switch кнопка, tier 3 shell (под вопросом — см. решение 1: без shell
-модель целостнее), file-read тулы с allowlist корней, OS-адаптеры.
+Не сделано / открыто: tier 3 shell (под вопросом — см. решение 1: без shell
+модель целостнее), pending-approval очередь (отменена решением 1),
+allowlist корней для file_read, OS-адаптеры (Windows-only), hybrid-режим
+как явная лестница surface, auto-детект docker с честным статусом
+«sandbox недоступен» из §2.
 
 ~~Бывшие открытые вопросы (закрыты выше)~~
 

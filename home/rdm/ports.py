@@ -51,7 +51,7 @@ def with_runner_service(profile: Profile) -> Profile:
     if freeze.FROZEN:
         cmd = f'"{sys.executable}" runner'
     else:
-        cmd = "python host/runner-mcp.py"
+        cmd = f'"{sys.executable}" host/runner-mcp.py'
     service = HostService(port=port, auth="bearer", cwd=str(freeze.app_dir()), cmd=cmd)
     return dataclasses.replace(profile, host_services=(*profile.host_services, service))
 
@@ -63,7 +63,7 @@ def with_gateway_service(profile: Profile) -> Profile:
     if freeze.FROZEN:
         cmd = f'"{sys.executable}" gateway'
     else:
-        cmd = "python -m rdm.gateway"
+        cmd = f'"{sys.executable}" -m rdm.gateway'
     service = HostService(port=port, auth="bearer", cwd=str(freeze.app_dir()), cmd=cmd)
     return dataclasses.replace(profile, host_services=(*profile.host_services, service))
 
@@ -75,7 +75,7 @@ def with_hostmcp_service(profile: Profile) -> Profile:
     if freeze.FROZEN:
         cmd = f'"{sys.executable}" hostmcp'
     else:
-        cmd = "python host/host-mcp.py"
+        cmd = f'"{sys.executable}" host/host-mcp.py'
     service = HostService(port=port, auth="bearer", cwd=str(freeze.app_dir()), cmd=cmd)
     return dataclasses.replace(profile, host_services=(*profile.host_services, service))
 

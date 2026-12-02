@@ -90,6 +90,7 @@ _KEYS: tuple[EnvKey, ...] = (
     EnvKey("TUNNEL_TAIL", "managed", readonly=True),
     EnvKey("MCP_BEARER_TOKEN", "managed", secret=True, readonly=True),
     EnvKey("MCP_PUBLIC_TOKEN", "managed", secret=True, readonly=True),
+    EnvKey("HOSTMCP_TOKEN", "managed", secret=True, readonly=True),
     EnvKey("INGRESS_TOKEN", "managed", secret=True, readonly=True),
     EnvKey("GATEWAY_TOKEN", "managed", secret=True, readonly=True),
     EnvKey("RELAY_URL", "ingress", readonly=True),

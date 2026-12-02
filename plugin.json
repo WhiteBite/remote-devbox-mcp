@@ -311,7 +311,34 @@
         "name": "host_access_kill",
         "readonly": false,
         "riskCategories": [
+          "host_execution",
+          "control_plane_mutation",
+          "secret_access"
+        ]
+      },
+      {
+        "name": "host_access_restart",
+        "readonly": false,
+        "riskCategories": [
           "host_execution"
+        ]
+      },
+      {
+        "name": "host_access_disable",
+        "readonly": false,
+        "riskCategories": [
+          "host_execution",
+          "control_plane_mutation",
+          "secret_access"
+        ]
+      },
+      {
+        "name": "host_access_enable",
+        "readonly": false,
+        "riskCategories": [
+          "host_execution",
+          "control_plane_mutation",
+          "secret_access"
         ]
       },
       {

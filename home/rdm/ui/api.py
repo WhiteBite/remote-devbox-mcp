@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import os
 import pathlib
 import subprocess
 import threading
@@ -30,7 +31,23 @@ LOG_SOURCES: dict[str, tuple[str, ...]] = {
         "rdm-gateway/proxy.out",
         "rdm-gateway/proxy.err",
     ),
+    "hostmcp": ("rdm-hostmcp/audit.log",),
 }
+
+
+def _log_bases(name: str, temp: pathlib.Path) -> list[pathlib.Path]:
+    """Базовые каталоги для glob-паттернов источника.
+
+    Аудит host-mcp переехал из %TEMP% в %LOCALAPPDATA%\\rdm-hostmcp; старые
+    логи остаются в TEMP — читаем оба, LOCALAPPDATA в приоритете.
+    """
+    if name == "hostmcp":
+        local = os.environ.get("LOCALAPPDATA", "")
+        bases = [pathlib.Path(local)] if local else []
+        if not bases or bases[0] != temp:
+            bases.append(temp)
+        return bases
+    return [temp]
 _TAIL_LINES = 200
 _EVENTS_TAIL_LINES = 2000
 _DIFF_TIMEOUT_SECONDS = 5.0
@@ -176,7 +193,12 @@ def collect_logs(source: str, needle: str) -> list[dict[str, object]]:
     active = _active_profile()
     logs: list[dict[str, object]] = []
     for name in (source,) if source else tuple(LOG_SOURCES):
-        files = sorted(path for pattern in LOG_SOURCES[name] for path in temp.glob(pattern))
+        files = sorted(
+            path
+            for base in _log_bases(name, temp)
+            for pattern in LOG_SOURCES[name]
+            for path in base.glob(pattern)
+        )
         if name == "host" and active:
             prefix = f"{active}-"
             files = [path for path in files if path.name.startswith(prefix)]

@@ -4,8 +4,9 @@
 туннели: `docker` — compose-стек (исторический путь, полная изоляция),
 `wsl` — мост внутри WSL2-дистрибутива (Docker Desktop не нужен),
 `host` — мост процессом на хосте (degraded: без sandbox и deny-mounts).
-`auto` — лесенка docker → wsl → host по `detect()`; пусто — `docker`
-(back-compat: старые .env не меняют поведения).
+`auto` — лесенка docker → podman → wsl по `detect()`; host туда не входит:
+неконтейнерный bash никогда не выбирается молча. Если ничего нет — `unavailable`.
+Пусто — `docker` (back-compat: старые .env не меняют поведения).
 
 cli/watchdog/doctor/netprobe ничего не знают про compose: вся разница за
 интерфейсом бэкенда (toolbox_up/state/stop, tunnel_up/logs, emit_artifacts).
@@ -48,7 +49,11 @@ def host_root() -> pathlib.Path:
     return pathlib.Path.home() / ".devbox"
 
 
-def _run_quiet(argv: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+def _run_quiet(
+    argv: list[str],
+    timeout: int = 15,
+    cwd: str | pathlib.Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             argv,
@@ -57,20 +62,23 @@ def _run_quiet(argv: list[str], timeout: int = 15) -> subprocess.CompletedProces
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            cwd=str(cwd) if cwd is not None else None,
         )
     except (OSError, subprocess.SubprocessError):
         return subprocess.CompletedProcess(argv, 127, "", "spawn failed")
 
 
 def docker_available() -> bool:
-    result = docker.run("info", "--format", "{{.ServerVersion}}", timeout=15)
+    # Бюджет detect() — до ~2s: docker info при выключенном Docker Desktop
+    # раньше висел 15s и блокировал весь резолв runtime'а.
+    result = docker.run("info", "--format", "{{.ServerVersion}}", timeout=2)
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
 def podman_available() -> bool:
     if _host_bin("podman") is None:
         return False
-    result = _run_quiet(["podman", "info", "--format", "{{.Host.OS}}"], timeout=15)
+    result = _run_quiet(["podman", "info", "--format", "{{.Host.OS}}"], timeout=2)
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
@@ -78,11 +86,22 @@ def wsl_distros() -> list[str]:
     """Пользовательские WSL-дистрибутивы; docker-desktop — кишки Docker Desktop."""
     if sys.platform != "win32" or shutil.which("wsl") is None:
         return []
-    result = _run_quiet(["wsl", "-l", "-q"])
+    # wsl.exe печатает список в UTF-16LE: байтовый захват и честный decode —
+    # выкидывание NUL из text-потока давало mojibake на не-ASCII именах.
+    try:
+        result = subprocess.run(
+            ["wsl", "-l", "-q"],
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
     if result.returncode != 0:
         return []
-    # wsl.exe -l -q печатает UTF-16LE: NUL-байты вырезаем
-    text = result.stdout.replace("\x00", "")
+    try:
+        text = result.stdout.decode("utf-16-le", errors="replace")
+    except ValueError:
+        text = result.stdout.decode("utf-8", errors="replace")
     names = [line.strip() for line in text.splitlines() if line.strip()]
     return [name for name in names if name.lower() not in _WSL_INTERNAL]
 
@@ -123,8 +142,11 @@ def detect(force: bool = False) -> dict[str, object]:
     return snapshot
 
 
-def resolve(env_map: dict[str, str]) -> str:
-    """docker | podman | wsl | host. Пустой RUNTIME — docker (back-compat), auto — лесенка."""
+_runtime_notice_printed = False
+
+
+def _resolve_fresh(env_map: dict[str, str]) -> str:
+    """Свежий резолв без учёта запиненного RUNTIME_EFFECTIVE."""
     requested = (env_map.get("RUNTIME") or "").strip().lower()
     if requested in ("docker", "podman", "wsl", "host"):
         return requested
@@ -137,7 +159,39 @@ def resolve(env_map: dict[str, str]) -> str:
         return "podman"
     if snapshot["wsl"]:
         return "wsl"
-    return "host"
+    return "unavailable"
+
+
+def resolve(env_map: dict[str, str]) -> str:
+    """docker | podman | wsl | host | unavailable.
+
+    Пустой RUNTIME — docker (back-compat). auto никогда не спускается в host:
+    неизолированный bash допустим только как явный informed opt-in RUNTIME=host.
+
+    Split-brain mitigation: apply_use пишет RUNTIME_EFFECTIVE в .env при старте
+    стека; пока пин есть, он побеждает свежий резолв — иначе смена окружения
+    (например, выключенный Docker Desktop) молча переключила бы backend, а
+    процессы/контейнеры старого остались бы висеть неконтролируемо. При
+    расхождении печатаем заметку с инструкцией миграции. Полная миграция
+    (stop старого backend + start нового) сознательно не автоматизирована.
+    """
+    global _runtime_notice_printed
+    pinned = (env_map.get("RUNTIME_EFFECTIVE") or "").strip().lower()
+    fresh = _resolve_fresh(env_map)
+    if pinned in ("docker", "podman", "wsl", "host"):
+        if pinned != fresh and fresh != "unavailable" and not _runtime_notice_printed:
+            _runtime_notice_printed = True
+            print(
+                f"runtime changed: запинен {pinned}, свежий резолв — {fresh}; "
+                "для миграции выполни devbox.py down && devbox.py start",
+                file=sys.stderr,
+            )
+        if pinned == "host":
+            _warn_host_runtime()
+        return pinned
+    if fresh == "host":
+        _warn_host_runtime()
+    return fresh
 
 
 def _toolbox_env(env_map: dict[str, str], root: str) -> dict[str, str]:
@@ -297,6 +351,70 @@ class PodmanBackend(DockerBackend):
         super().__init__(compose_file, exe="podman")
 
 
+class UnavailableBackend:
+    """Честный backend-заглушка для RUNTIME=auto без docker/podman/wsl.
+
+    Не падаем молча в host: любая попытка поднять стек возвращает ошибку и
+    печатает actionable-инструкцию, а probes видят missing вместо ложного ok.
+    """
+
+    name = "unavailable"
+
+    def __init__(self, env_map: dict[str, str] | None = None, compose_file: str | None = None) -> None:
+        self.env_map = env_map or {}
+        self.compose_file = compose_file
+
+    @staticmethod
+    def _instructions() -> str:
+        return (
+            "RUNTIME=auto: не найден ни Docker/Podman, ни пользовательский WSL-дистрибутив. "
+            "Запусти Docker Desktop (или установи WSL-дистрибутив) и повтори. "
+            "Для задач только про машину оператора используй host_access=diag; "
+            "RUNTIME=host остаётся явным небезопасным opt-in без контейнерной изоляции."
+        )
+
+    def _fail(self) -> int:
+        print(self._instructions(), file=sys.stderr)
+        return 1
+
+    def toolbox_up(self, recreate: bool = False) -> int:
+        return self._fail()
+
+    def stack_up(self) -> int:
+        return self._fail()
+
+    def tunnel_up(self, service: str, recreate: bool = False) -> int:
+        return self._fail()
+
+    def toolbox_state(self) -> str:
+        return "missing"
+
+    def toolbox_healthy(self) -> bool:
+        return False
+
+    def toolbox_stop(self) -> None:
+        return None
+
+    def stack_down(self) -> int:
+        return 0
+
+    def tunnels_stop(self) -> None:
+        return None
+
+    def logs(self, service: str, tail: int = 200) -> str:
+        return ""
+
+    def emit_artifacts(self, profile, name: str, agents: str) -> bool:
+        print(self._instructions(), file=sys.stderr)
+        return False
+
+    def gitleaks(self, profile, name: str, log_root: pathlib.Path, config: pathlib.Path) -> None:
+        return None
+
+    def status(self) -> str:
+        return "rdm-runtime unavailable\n"
+
+
 class HostBackend:
     """Toolbox и туннели — процессы на хосте через procman-примитивы.
 
@@ -322,8 +440,17 @@ class HostBackend:
 
     # --- toolbox -------------------------------------------------------
 
+    def _install_marker(self) -> pathlib.Path:
+        return self.bridge_dir / ".install-ok"
+
     def _bridge_installed(self) -> bool:
-        return (self.bridge_dir / "package.json").exists()
+        # Маркер пишется только после ВСЕХ шагов: раньше package.json клонированного
+        # репо засчитывался как «установлено», и упавший первый install навсегда
+        # блокировал повторную установку.
+        try:
+            return self._install_marker().read_text(encoding="utf-8").strip() == BRIDGE_COMMIT
+        except OSError:
+            return False
 
     def _install_bridge(self) -> bool:
         git = _host_bin("git")
@@ -332,19 +459,30 @@ class HostBackend:
             print("host runtime: нужны git и node/npm на PATH", file=sys.stderr)
             return False
         self.bridge_dir.parent.mkdir(parents=True, exist_ok=True)
-        steps = [
-            [git, "clone", BRIDGE_REPO, str(self.bridge_dir)],
-            [git, "-C", str(self.bridge_dir), "checkout", BRIDGE_COMMIT],
-            [npm, "ci"],
-            [npm, "run", "build"],
-            [npm, "run", "setup:native"],
+        # npm-шаги обязаны идти с cwd=bridge_dir: без cwd они выполнялись в каталоге
+        # процесса devbox и «успешно» собирали не тот проект. clone пропускаем,
+        # если каталог уже склонирован — повторный install идёт идемпотентно.
+        cloned = (self.bridge_dir / ".git").exists()
+        steps: list[tuple[list[str], pathlib.Path | None]] = []
+        if not cloned:
+            steps.append(([git, "clone", BRIDGE_REPO, str(self.bridge_dir)], None))
+        steps.append(([git, "-C", str(self.bridge_dir), "checkout", BRIDGE_COMMIT], None))
+        steps += [
+            ([npm, "ci"], self.bridge_dir),
+            ([npm, "run", "build"], self.bridge_dir),
+            ([npm, "run", "setup:native"], self.bridge_dir),
         ]
-        for argv in steps:
-            result = _run_quiet(argv, timeout=900)
+        for argv, cwd in steps:
+            result = _run_quiet(argv, timeout=900, cwd=cwd)
             if result.returncode != 0:
                 print(f"host runtime: bridge install failed: {' '.join(argv)}\n{result.stderr.strip()[:400]}", file=sys.stderr)
+                self._install_marker().unlink(missing_ok=True)
                 return False
         self._warm_native_cache()
+        try:
+            self._install_marker().write_text(BRIDGE_COMMIT + "\n", encoding="utf-8")
+        except OSError:
+            return False
         return True
 
     def _warm_native_cache(self, timeout: float = 240.0) -> None:
@@ -699,10 +837,28 @@ class WslBackend(HostBackend):
         return True
 
 
+_host_warning_printed = False
+_host_warning_stream = None
+
+
+def _warn_host_runtime() -> None:
+    """Громкое предупреждение для явного RUNTIME=host, один раз на stderr процесса."""
+    global _host_warning_printed, _host_warning_stream
+    if _host_warning_printed and _host_warning_stream is sys.stderr:
+        return
+    _host_warning_printed = True
+    _host_warning_stream = sys.stderr
+    print(
+        "ВНИМАНИЕ: RUNTIME=host — bash агента выполняется от Windows-пользователя "
+        "без контейнерной изоляции; deny-mounts и sandbox не действуют.",
+        file=sys.stderr,
+    )
+
+
 def backend_for(
     env_map: dict[str, str],
     compose_file: str | None = None,
-) -> DockerBackend | HostBackend | WslBackend:
+) -> DockerBackend | HostBackend | WslBackend | UnavailableBackend:
     """Бэкенд по RUNTIME из env_map; compose_file нужен только docker-ветке."""
     name = resolve(env_map)
     if name == "docker":
@@ -717,4 +873,7 @@ def backend_for(
         distros = wsl_distros()
         distro = (env_map.get("WSL_DISTRO") or "").strip() or (distros[0] if distros else "Ubuntu")
         return WslBackend(env_map, distro)
+    if name == "unavailable":
+        return UnavailableBackend(env_map, compose_file=compose_file)
+    _warn_host_runtime()
     return HostBackend(env_map, compose_file=compose_file)

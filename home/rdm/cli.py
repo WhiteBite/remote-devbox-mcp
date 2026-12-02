@@ -71,7 +71,9 @@ def _issued_url(env_map: dict[str, str]) -> str:
     return netprobe.issued_url(env_map, COMPOSE_FILE)
 
 
-def _backend(env_map: dict[str, str]) -> runtime.DockerBackend | runtime.HostBackend | runtime.WslBackend:
+def _backend(
+    env_map: dict[str, str],
+) -> runtime.DockerBackend | runtime.HostBackend | runtime.WslBackend | runtime.UnavailableBackend:
     return runtime.backend_for(env_map, COMPOSE_FILE)
 
 
@@ -122,6 +124,36 @@ def _gateway_port(env_map: dict[str, str]) -> int | None:
     return tokens.gateway_port_for(profile) if profile is not None else None
 
 
+def _hostmcp_access(env_map: dict[str, str]) -> tuple[int | None, str]:
+    """Порт/тир host-mcp для handoff-текста; off наружу не рекламируется."""
+    profile = _load_active_profile(env_map)
+    if profile is None or profile.host_access == "off":
+        return None, ""
+    return profile.host_mcp_port or ports.DEFAULT_HOSTMCP_PORT, profile.host_access
+
+
+def _ensure_hostmcp_token(env: envfile.EnvFile, profile: profiles.Profile, *, rotate: bool = False) -> str:
+    """Отдельный токен host-mcp: не переиспользуем MCP_PUBLIC_TOKEN."""
+    token = env.get("HOSTMCP_TOKEN") or ""
+    if getattr(profile, "host_access", "off") == "off":
+        return token
+    if rotate or not token:
+        token = secrets.token_urlsafe(32)
+        env.set("HOSTMCP_TOKEN", token)
+    return token
+
+
+def _print_host_service_report(report: list[str]) -> None:
+    """Не прячем частичные падения host-сервисов в успешном apply_use."""
+    for line in report:
+        print(f"host-service: {line}")
+    if any("FAILED" in line for line in report):
+        print(
+            "ВНИМАНИЕ: часть host-сервисов не поднялась — смотри FAILED выше и *.err в rdm-host",
+            file=sys.stderr,
+        )
+
+
 def _runner_json(command: profiles.RunnerCommand) -> dict[str, object]:
     return {
         "name": command.name,
@@ -143,10 +175,8 @@ def _script_json(script: profiles.Script) -> dict[str, object]:
 
 def _with_runner(profile: profiles.Profile, name: str) -> profiles.Profile:
     if profile.host_access != "off":
-        os.environ["HOSTMCP_TIER"] = profile.host_access
+        # HOSTMCP_* передаётся дочернему процессу whitelist'ом в procman, не через os.environ.
         profile = ports.with_hostmcp_service(profile)
-    else:
-        os.environ.pop("HOSTMCP_TIER", None)
     if not profile.runner_commands:
         os.environ.pop("RUNNER_CONFIG", None)
         return profile
@@ -325,6 +355,7 @@ def apply_use(name: str, with_watchdog: bool = True) -> int:
     base_profile = profile
     profile = _with_runner(profile, name)
     env = envfile.EnvFile.load(ENV_FILE)
+    hostmcp_token = _ensure_hostmcp_token(env, base_profile)
     active = env.get("ACTIVE_PROFILE")
     if active:
         procman.stop_host_services(active)
@@ -339,6 +370,13 @@ def apply_use(name: str, with_watchdog: bool = True) -> int:
         range_text = ",".join(f"{lo}-{hi}" for lo, hi in policy.ranges)
         allowed_text = f"{allowed_text}; ranges {range_text}" if allowed_text else f"ranges {range_text}"
     _ensure_relay_subdomain(env)
+    # Пин эффективного runtime на время жизни стека: иначе смена окружения
+    # (погасший Docker Desktop и т.п.) молча переключила бы backend, а процессы
+    # старого остались бы висеть (split-brain). Пин пересчитывается при каждом
+    # apply_use от свежего резолва — миграция осознанная, через down && start.
+    fresh_runtime = runtime._resolve_fresh(env.as_map())
+    if fresh_runtime != "unavailable":
+        env.set("RUNTIME_EFFECTIVE", fresh_runtime)
     env.write(ENV_FILE)
     dir_mounts = frozenset(
         mount
@@ -347,7 +385,14 @@ def apply_use(name: str, with_watchdog: bool = True) -> int:
     )
     OVERRIDE_FILE.write_text(render.render_override(profile, dir_mounts), encoding="utf-8")
     env_map = env.as_map()
-    procman.restart_host_services(profile, name, HOME_DIR, env_map.get("MCP_PUBLIC_TOKEN", ""))
+    report = procman.restart_host_services(
+        profile,
+        name,
+        HOME_DIR,
+        env_map.get("MCP_PUBLIC_TOKEN", ""),
+        hostmcp_token=hostmcp_token,
+    )
+    _print_host_service_report(report)
     if profile.exposed_mcps and env_map.get("GATEWAY_TOKEN"):
         procman.start_gateway(profile, env_map["GATEWAY_TOKEN"], HOME_DIR)
     else:
@@ -423,10 +468,12 @@ def _chat(full: bool) -> int:
     if not full:
         print("--- чат-блок (маскированный) ---")
     _refresh_manifest_from_env()
+    hostmcp_port, hostmcp_tier = _hostmcp_access(env_map)
     print(
         tokens.chat_block(
             env_map, _issued_url(env_map), full, _preview_url(env_map),
             _runner_port(env_map), _self_authed_ports(env_map), _gateway_port(env_map),
+            hostmcp_port=hostmcp_port, hostmcp_tier=hostmcp_tier,
         )
     )
     return 0
@@ -464,10 +511,12 @@ def _start(name: str | None, with_preview: bool, with_watchdog: bool = True) -> 
     _refresh_manifest_from_env()
     print()
     print("=== Скопируй агенту (arena.ai и любой агентский сайт) ===")
+    hostmcp_port, hostmcp_tier = _hostmcp_access(env_map)
     print(
         tokens.chat_block(
             env_map, _issued_url(env_map), True, _preview_url(env_map),
             _runner_port(env_map), _self_authed_ports(env_map), _gateway_port(env_map),
+            hostmcp_port=hostmcp_port, hostmcp_tier=hostmcp_tier,
         )
     )
     print("=== Затем напиши задачу. ===")
@@ -569,7 +618,23 @@ def _issue_tokens() -> int:
             except (ValueError, OSError) as error:
                 print(f"profile error: {error}", file=sys.stderr)
             else:
-                procman.restart_host_services(profile, active, HOME_DIR, env_map.get("MCP_PUBLIC_TOKEN", ""))
+                before = env.get("HOSTMCP_TOKEN") or ""
+                hostmcp_token = _ensure_hostmcp_token(
+                    env,
+                    profile,
+                    rotate=getattr(profile, "host_access", "off") != "off",
+                )
+                if hostmcp_token != before:
+                    env.write(ENV_FILE)
+                    env_map = env.as_map()
+                report = procman.restart_host_services(
+                    profile,
+                    active,
+                    HOME_DIR,
+                    env_map.get("MCP_PUBLIC_TOKEN", ""),
+                    hostmcp_token=hostmcp_token,
+                )
+                _print_host_service_report(report)
                 if profile.exposed_mcps:
                     procman.start_gateway(profile, env_map.get("GATEWAY_TOKEN", ""), HOME_DIR)
                 else:
@@ -584,10 +649,12 @@ def _issue_tokens() -> int:
             file=sys.stderr,
         )
         return 1
+    hostmcp_port, hostmcp_tier = _hostmcp_access(env_map)
     print(
         tokens.chat_block(
             env_map, _issued_url(env_map), True, _preview_url(env_map),
             _runner_port(env_map), _self_authed_ports(env_map), _gateway_port(env_map),
+            hostmcp_port=hostmcp_port, hostmcp_tier=hostmcp_tier,
         )
     )
     return 0
@@ -652,10 +719,12 @@ def _cockpit() -> int:
 
 def _block(masked: bool) -> int:
     env_map = envfile.EnvFile.load(ENV_FILE).as_map()
+    hostmcp_port, hostmcp_tier = _hostmcp_access(env_map)
     print(
         tokens.chat_block(
             env_map, _issued_url(env_map), not masked, _preview_url(env_map),
             _runner_port(env_map), _self_authed_ports(env_map), _gateway_port(env_map),
+            hostmcp_port=hostmcp_port, hostmcp_tier=hostmcp_tier,
         )
     )
     return 0
@@ -797,9 +866,12 @@ def _clean_tools() -> int:
     from rdm import clean_tools, docker
 
     env_map = envfile.EnvFile.load(ENV_FILE).as_map()
-    if runtime.resolve(env_map) in ("docker", "podman"):
-        exe = runtime.resolve(env_map)
-        return clean_tools.clean_tools(runner=functools.partial(docker.run, exe=exe))
+    resolved = runtime.resolve(env_map)
+    if resolved in ("docker", "podman"):
+        return clean_tools.clean_tools(runner=functools.partial(docker.run, exe=resolved))
+    if resolved == "unavailable":
+        print(runtime.UnavailableBackend()._instructions(), file=sys.stderr)
+        return 1
     removed = clean_tools.clean_volume(runtime.host_root() / "tools")
     for spec in removed:
         print(f"удалён {spec}")

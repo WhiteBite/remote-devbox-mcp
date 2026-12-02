@@ -173,6 +173,29 @@ def _handle_profile_use(params: dict[str, Any]) -> dict[str, Any]:
     return service.profile_use(str(params.get("name", "")))
 
 
+def _handle_host_access_status(params: dict[str, Any]) -> dict[str, Any]:
+    return service.host_access_status()
+
+
+def _handle_host_access_kill(params: dict[str, Any]) -> dict[str, Any]:
+    return service.host_access_kill()
+
+
+def _handle_host_access_restart(params: dict[str, Any]) -> dict[str, Any]:
+    return service.host_access_restart()
+
+
+def _handle_host_access_disable(params: dict[str, Any]) -> dict[str, Any]:
+    return service.host_access_disable()
+
+
+def _handle_host_access_enable(params: dict[str, Any]) -> dict[str, Any]:
+    return service.host_access_enable(
+        str(params.get("tier", "")),
+        params.get("confirm") is True,
+    )
+
+
 def _handle_stop_host(params: dict[str, Any]) -> dict[str, Any]:
     return service.stop_host()
 
@@ -267,6 +290,11 @@ def _build_server() -> RpcPluginServer:
     server.register("stack_start", _handle_stack_start)
     server.register("stack_down", _handle_stack_down)
     server.register("profile_use", _handle_profile_use)
+    server.register("host_access_status", _handle_host_access_status)
+    server.register("host_access_kill", _handle_host_access_kill)
+    server.register("host_access_restart", _handle_host_access_restart)
+    server.register("host_access_disable", _handle_host_access_disable)
+    server.register("host_access_enable", _handle_host_access_enable)
     server.register("stop_host", _handle_stop_host)
     server.register("ingress_control", _handle_ingress_control)
     server.register("watchdog_control", _handle_watchdog_control)
