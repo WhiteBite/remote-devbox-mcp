@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from rdm import runtime, tunnels
@@ -18,11 +19,20 @@ from rdm import runtime, tunnels
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
+    return host in {"127.0.0.1", "::1", "localhost"} or host.startswith("127.")
+
+
 def probe_http(url: str, token: str | None, timeout: float = 10.0) -> int:
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     request = urllib.request.Request(url, headers=headers)
+    # Direct-opener нужен только loopback: мёртвый системный прокси не должен
+    # вешать локальный detect. Публичные tunnel-пробы наоборот обязаны уважать
+    # корпоративный proxy, иначе в ограниченной сети ложно считаются мёртвыми.
+    opener = _DIRECT_OPENER if _loopback_url(url) else urllib.request.build_opener()
     try:
-        with _DIRECT_OPENER.open(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             return int(response.status)
     except urllib.error.HTTPError as error:
         return int(error.code)

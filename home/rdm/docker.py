@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from rdm import hostos
+from rdm.childproc import base_child_env
 
 _DEFAULT_COMPOSE_FILE = str(Path(__file__).resolve().parent.parent / "docker-compose.yml")
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -45,6 +46,9 @@ def _exec(
         encoding="utf-8",
         errors="replace",
         creationflags=_CREATE_NO_WINDOW,
+        # docker-cli исполняет credential/helper plugins: не отдаём им unrelated
+        # секреты родителя, только системный whitelist и docker-контекст.
+        env=base_child_env(),
         **popen_kwargs,
     )
     try:

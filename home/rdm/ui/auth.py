@@ -17,19 +17,55 @@ import tempfile
 import time
 from pathlib import Path
 
-from rdm import freeze
+from rdm import envfile, freeze
 
 _BOOTSTRAP_TTL_SECONDS = 30
 _HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
+_legacy_purged = False
+
+
+def _legacy_temp_state_dir() -> Path:
+    return Path(tempfile.gettempdir()) / "rdm-ui"
 
 
 def ui_state_dir() -> Path:
+    """Каталог состояния cockpit: secret, bootstrap-token, pids, логи UI.
+
+    Windows — %LOCALAPPDATA%\\rdm-ui (per-user, не shared %TEMP%: там любой
+    локальный юзер читает чужие файлы, а chmod 0600 на NTFS ничего не значит).
+    """
     override = os.environ.get("RDM_UI_STATE_DIR")
     if override:
         return Path(override)
     if sys.platform == "win32":
-        return Path(tempfile.gettempdir()) / "rdm-ui"
+        local = os.environ.get("LOCALAPPDATA")
+        base = Path(local) if local else Path(tempfile.gettempdir())
+        return base / "rdm-ui"
     return Path.home() / ".devbox" / "rdm-ui"
+
+
+def _purge_legacy_temp_state() -> None:
+    """Разовая зачистка секретов, оставшихся от эпохи shared-%TEMP% каталога."""
+    global _legacy_purged
+    if _legacy_purged or os.environ.get("RDM_UI_STATE_DIR") or sys.platform != "win32":
+        return
+    _legacy_purged = True
+    legacy = _legacy_temp_state_dir()
+    if legacy == ui_state_dir():
+        return
+    for name in ("secret", "bootstrap.json"):
+        try:
+            (legacy / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _restrict(path: Path) -> None:
+    """user-only ACL (icacls на Windows, chmod 0600 на posix) — паттерн envfile."""
+    try:
+        envfile.restrict_permissions(path)
+    except OSError:
+        pass
 
 
 def static_dir() -> Path:
@@ -55,13 +91,12 @@ def load_or_create_secret() -> str:
         value = ""
     if _HEX64.match(value):
         return value
+    _purge_legacy_temp_state()
     path.parent.mkdir(parents=True, exist_ok=True)
+    _restrict(path.parent)
     fresh = secrets.token_hex(32)
     _atomic_write(path, fresh + "\n")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+    _restrict(path)
     return fresh
 
 
@@ -80,10 +115,13 @@ class SessionStore:
 
 def write_bootstrap() -> str:
     token = secrets.token_urlsafe(32)
+    _purge_legacy_temp_state()
     path = ui_state_dir() / "bootstrap.json"
     path.parent.mkdir(parents=True, exist_ok=True)
+    _restrict(path.parent)
     payload = json.dumps({"token": token, "exp": time.time() + _BOOTSTRAP_TTL_SECONDS})
     _atomic_write(path, payload)
+    _restrict(path)
     return token
 
 

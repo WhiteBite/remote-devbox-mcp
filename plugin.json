@@ -403,8 +403,22 @@
         "readonly": true
       },
       {
+        "name": "handoff_reveal",
+        "readonly": false,
+        "riskCategories": [
+          "secret_access"
+        ]
+      },
+      {
         "name": "agent_prompt",
         "readonly": true
+      },
+      {
+        "name": "agent_prompt_reveal",
+        "readonly": false,
+        "riskCategories": [
+          "secret_access"
+        ]
       },
       {
         "name": "connection_check",

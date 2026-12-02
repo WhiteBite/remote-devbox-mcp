@@ -45,12 +45,36 @@ def resolve(argv: list[str], cwd: Path) -> list[str] | str:
     return [exe] + argv[1:]
 
 
+# Единый whitelist для host-детей: installer'ы winget и npm/postinstall —
+# чужой код, поэтому наследуем только операционные переменные, никогда не
+# HOSTMCP_TOKEN/MCP_*/INGRESS_TOKEN/GATEWAY_TOKEN и пользовательские API-ключи.
+# Регистр ключей Windows нестабилен (SystemRoot/SYSTEMROOT, ComSpec/COMSPEC),
+# поэтому перечислены обе встречающиеся формы.
+SAFE_ENV_KEYS = (
+    "PATH",
+    "SystemRoot", "SYSTEMROOT", "windir", "WINDIR",
+    "ComSpec", "COMSPEC", "PATHEXT",
+    "TEMP", "TMP", "TMPDIR",
+    "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+    "CommonProgramFiles", "CommonProgramFiles(x86)",
+    "USERNAME", "PUBLIC", "PSModulePath", "PROCESSOR_ARCHITECTURE",
+    "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
+    "SystemDrive", "NUMBER_OF_PROCESSORS", "HOMEDRIVE", "HOMEPATH",
+    "HOME", "LANG", "USER", "SHELL",
+    # Тулчейн-переменные нужны runner-процессам проекта; секретами не являются.
+    "JAVA_HOME", "FLUTTER_ROOT",
+    # Docker/Podman иногда живут на нестандартном socket/контексте.
+    "DOCKER_HOST", "DOCKER_CONTEXT", "PODMAN_HOST",
+)
+
+
+def base_child_env() -> dict[str, str]:
+    """Whitelist-окружение без наследования родительских секретов."""
+    return {key: os.environ[key] for key in SAFE_ENV_KEYS if os.environ.get(key)}
+
+
 def child_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Минимальное окружение ребёнка: системный минимум + env команды."""
-    base = {}
-    for k in ("PATH", "SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP",
-              "USERPROFILE", "HOME", "JAVA_HOME", "FLUTTER_ROOT"):
-        if os.environ.get(k):
-            base[k] = os.environ[k]
+    """Минимальное окружение ребёнка: whitelist + явно разрешённый env команды."""
+    base = base_child_env()
     base.update(env or {})
     return base

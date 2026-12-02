@@ -92,7 +92,7 @@ def _watchdog_alive() -> bool:
 _compose_ps_lock = threading.Lock()
 _compose_ps_cache: tuple[str, str, float] | None = None
 _probe_lock = threading.Lock()
-_probe_cache: tuple[int, int | None, int | None, dict[str, bool | None], float] | None = None
+_probe_cache: tuple[int, int | None, int | None, int | None, dict[str, bool | None], float] | None = None
 _clock = time.monotonic
 
 
@@ -117,32 +117,35 @@ def _compose_ps(compose_file: str) -> str:
         return value
 
 
-def _probe_ports(port: int, runner_port: int | None, gateway_port: int | None) -> dict[str, bool | None]:
+def _probe_ports(
+    port: int, runner_port: int | None, gateway_port: int | None, hostmcp_port: int | None = None
+) -> dict[str, bool | None]:
     global _probe_cache
     with _probe_lock:
         now = _clock()
         if _probe_cache is not None:
-            cached_port, cached_runner, cached_gateway, value, at = _probe_cache
+            cached_port, cached_runner, cached_gateway, cached_hostmcp, value, at = _probe_cache
             if (
                 cached_port == port
                 and cached_runner == runner_port
                 and cached_gateway == gateway_port
+                and cached_hostmcp == hostmcp_port
                 and now - at < PROBE_PORTS_TTL_SECONDS
             ):
                 return value
-    value = _probe_ports_live(port, runner_port, gateway_port)
+    value = _probe_ports_live(port, runner_port, gateway_port, hostmcp_port)
     with _probe_lock:
-        _probe_cache = (port, runner_port, gateway_port, value, _clock())
+        _probe_cache = (port, runner_port, gateway_port, hostmcp_port, value, _clock())
     return value
 
 
 def _probe_ports_live(
-    port: int, runner_port: int | None, gateway_port: int | None
+    port: int, runner_port: int | None, gateway_port: int | None, hostmcp_port: int | None
 ) -> dict[str, bool | None]:
     def probe(target: int) -> bool:
         return netprobe.can_connect(target, timeout=VITALS_PROBE_TIMEOUT_SECONDS)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
         pending: dict[str, concurrent.futures.Future[bool]] = {
             "cockpit": pool.submit(probe, port),
             "ingress": pool.submit(probe, procman.INGRESS_PORT),
@@ -152,6 +155,11 @@ def _probe_ports_live(
             pending["runner"] = pool.submit(probe, runner_port)
         if gateway_port:
             pending["gateway"] = pool.submit(probe, gateway_port)
+        if hostmcp_port:
+            # hostmcp — bearer-сервис: auth-proxy на порту, backend на port+1;
+            # живость поверхности = оба слушают, иначе агент получит 502/503
+            pending["hostmcp"] = pool.submit(probe, hostmcp_port)
+            pending["hostmcp_backend"] = pool.submit(probe, hostmcp_port + 1)
         return {name: future.result() for name, future in pending.items()}
 
 
@@ -161,9 +169,10 @@ def build_status(port: int) -> dict[str, object]:
     profile_path = profiles.find(active) if active else None
     runner_port = cli._runner_port(env_map)
     gateway_port = cli._gateway_port(env_map)
+    hostmcp_port, _hostmcp_tier = cli._hostmcp_access(env_map)
     return {
         "compose_ps": _compose_ps(cli.COMPOSE_FILE),
-        "ports": _probe_ports(port, runner_port, gateway_port),
+        "ports": _probe_ports(port, runner_port, gateway_port, hostmcp_port),
         "host_services": _pidfile_alive(hostos.tempdir() / "rdm-host" / f"{active}-pids.txt"),
         "ingress_pids": _pidfile_alive(hostos.tempdir() / "rdm-ingress" / "pids.txt"),
         "watchdog": _watchdog_alive(),

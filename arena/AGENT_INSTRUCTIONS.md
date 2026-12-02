@@ -105,8 +105,13 @@ bash проекта без контейнера (degraded-рантайм, не �
 Операционная процедура:
 
 1. Проверяю тир и состав тулов в манифесте: секция `host_access` в
-   `/p/9000/manifest.json` (`diag` = read-only, `admin` = + мутации). Не
-   угадываю — чего нет в списке, того нельзя.
+   `/p/9000/manifest.json`. Не угадываю — чего нет в списке, того нельзя.
+   Тир `diag` (read-only): `host_system_info`, `host_disk_usage`,
+   `host_processes`, `host_services`, `host_net_summary`, `host_net_test`,
+   `host_net_listeners`, `host_file_read`. Тир `admin` добавляет мутации:
+   `host_package_search`, `host_package_install`, `host_package_remove`,
+   `host_clean_temp`, `host_service_control`. Канонический список с
+   однострочниками — `arena/TOOLS.md` (секция условных тулов).
 2. `host_*` — только для задач машины. Работу с проектом через них не делаю
    никогда: это не generic-shell и не замена bash моста.
 3. Установка пакета: сначала `host_package_search`, ставлю
@@ -280,7 +285,10 @@ flutter run -d web-server --web-hostname 0.0.0.0 --web-port 8788   # headless-с
 | Нет TTY/interactive | не использовать интерактивные команды |
 | host_* вызов висит/таймаутит | вероятно UAC-окно у оператора; НЕ ретрай-лупить — стоп и доклад пользователю |
 | host_package_* падает с «winget not found» | winget отсутствует/не на PATH у оператора — сообщить пользователю, не ставить самому |
-| 502/bad gateway на /p/8801 | host-mcp процесс не поднят или kill-switch; НЕ обходить — спросить пользователя |
+| 502 с JSON `{"error":"bad_gateway"}` на /p/8801 | ingress жив, но host-mcp процесс не поднят (не стартовал, упал или сработал kill-switch); НЕ обходить и не ретрай-лупить — доклад пользователю (оператор поднимает стек заново или проверяет %LOCALAPPDATA%
+dm-hostmcpudit.log и cockpit) |
+| 502/503 с HTML-страницей Cloudflare на /p/8801 | это край туннеля, а не host-mcp — обычные правила ретрая 502/530 из начала таблицы |
+| 401 на /p/8801 | перепутан токен: host-access требует отдельный HOSTMCP_TOKEN, а не HOST_TOKEN раннера и не MCP_PUBLIC_TOKEN |
 
 Команда восстановления после сброса песочницы: `./mcp resume [--auto]` —
 берёт открытые джобы из файла состояния и дозапрашивает их результаты на мосту.

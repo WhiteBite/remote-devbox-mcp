@@ -240,14 +240,29 @@ def _handle_permission_reply(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_handoff_block(params: dict[str, Any]) -> dict[str, Any]:
-    return service.handoff_block(bool(params.get("reveal", False)))
+    # Базовая read-only команда никогда не раскрывает токены, даже если клиент
+    # передал reveal=true: reveal вынесен в отдельную mutating/secret_access команду.
+    return service.handoff_block(False)
+
+
+def _handle_handoff_reveal(params: dict[str, Any]) -> dict[str, Any]:
+    return service.handoff_block(True)
 
 
 def _handle_agent_prompt(params: dict[str, Any]) -> dict[str, Any]:
     return service.agent_prompt(
         str(params.get("task", "")),
         str(params.get("acceptance", "")),
-        bool(params.get("reveal", False)),
+        False,
+        str(params.get("client", "universal")),
+    )
+
+
+def _handle_agent_prompt_reveal(params: dict[str, Any]) -> dict[str, Any]:
+    return service.agent_prompt(
+        str(params.get("task", "")),
+        str(params.get("acceptance", "")),
+        True,
         str(params.get("client", "universal")),
     )
 
@@ -306,7 +321,9 @@ def _build_server() -> RpcPluginServer:
     server.register("permissions_pending", _handle_permissions_pending)
     server.register("permission_reply", _handle_permission_reply)
     server.register("handoff_block", _handle_handoff_block)
+    server.register("handoff_reveal", _handle_handoff_reveal)
     server.register("agent_prompt", _handle_agent_prompt)
+    server.register("agent_prompt_reveal", _handle_agent_prompt_reveal)
     server.register("poll", _handle_poll)
     server.register("connection_check", _handle_connection_check)
     return server

@@ -121,6 +121,34 @@ def _active() -> str:
     return envfile.EnvFile.load(ENV_FILE).as_map().get("ACTIVE_PROFILE", "")
 
 
+def _host_access_tier() -> str:
+    """Тир host-access активного профиля (off/diag/admin); неизвестно — '?'."""
+    name = _active()
+    path = profiles.find(name) if name else None
+    if path is None:
+        return "off"
+    try:
+        profile = profiles.load(path)
+    except (ValueError, OSError):
+        return "?"
+    tier = getattr(profile, "host_access", "off")
+    return tier if tier in ("off", "diag", "admin") else "?"
+
+
+def _host_access_kill(icon) -> None:
+    """Kill-switch: выключает host-access через CLI (devbox.py host-access disable)."""
+
+    def work() -> None:
+        result = _devbox("host-access", "disable", timeout=120)
+        if result.returncode == 0:
+            _notify(icon, "host-access выключен (kill-switch)")
+        else:
+            line = (result.stderr.strip().splitlines() or result.stdout.strip().splitlines() or ["без вывода"])[-1]
+            _notify(icon, f"host-access disable: {line[:150]}")
+
+    _background(icon, work)
+
+
 def _profiles() -> list[str]:
     return profiles.available()
 
@@ -351,6 +379,13 @@ def _build_menu():
         pystray.MenuItem("Другой профиль", start_menu),
         pystray.MenuItem("Скопировать блок ещё раз", lambda i, it: _copy_block(i)),
         pystray.MenuItem("Скопировать маскированный", lambda i, it: _copy_block(i, full=False)),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(lambda i: f"Host-access: {_host_access_tier()}", None, enabled=False),
+        pystray.MenuItem(
+            "Выключить host-access (kill-switch)",
+            lambda i, it: _host_access_kill(i),
+            enabled=lambda i: _host_access_tier() in ("diag", "admin"),
+        ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Открыть UI приложения (локально)", _open_ui),
         pystray.MenuItem("Открыть cockpit", _open_cockpit),

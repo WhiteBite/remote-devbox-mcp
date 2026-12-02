@@ -125,7 +125,7 @@ docker compose logs cloudflared-ingress | Select-String trycloudflare
 ```
 
 `use` печатает каталог, из которого взят профиль (строка `профиль <имя> ← <каталог>`),
-и валидирует его R1–R33 fail-fast. Добавить свой профиль: скопируй
+и валидирует его R1–R45 fail-fast. Добавить свой профиль: скопируй
 `..\projects\_template.json` в `~/.devbox/projects/<имя>.json` и заполни; свой
 каталог профилей — через `RDM_PROJECTS_DIR` в окружении.
 
@@ -256,14 +256,19 @@ Ingress rout'ит только порты из `$AllowedPorts` профиля + 
   **на время конкретной админ-задачи** и возвращайся к `diag`/`off` после
   неё — постоянный admin без необходимости расширяет blast radius зря.
 
-Включение:
+Включение — команда `host-access` (правит профиль и применяет его, это
+основной путь):
 
 ```powershell
-# в профиле projects/<имя>.json:
-#   "host_access": "diag",          # или "admin"
-#   "host_mcp_port": 8801           # опционально, дефолт 8801 (backend+1)
-.\devbox.cmd use <имя>     # применяет профиль и поднимает host-mcp + auth-proxy
+python home/devbox.py host-access enable diag    # или admin — на время админ-задачи
+python home/devbox.py host-access status         # текущий тир активного профиля
+python home/devbox.py host-access disable        # kill-switch: выключает поверхность
 ```
+
+Можно и вручную: выставить в `projects/<имя>.json` поле `"host_access": "diag"`
+(или `"admin"`; опционально `"host_mcp_port": 8801` — дефолт 8801, backend на
+порт+1) и применить `.\devbox.cmd use <имя>`. Тот же kill-switch есть в трее
+(пункт «Выключить host-access») и в cockpit.
 
 Авторизация — отдельный токен `HOSTMCP_TOKEN` (не `HOST_TOKEN` раннера и не
 токены моста; ротируется `issue-tokens` вместе с остальными). Агент получает
@@ -272,9 +277,10 @@ Ingress rout'ит только порты из `$AllowedPorts` профиля + 
 неэлеваирован, действие требующее admin поднимает у тебя штатное окно UAC —
 его жмёшь ты сам. Аудит каждого вызова (hash-chain, формат раннера):
 `%LOCALAPPDATA%\rdm-hostmcp\audit.log` (логи старых версий — в
-`%TEMP%\rdm-hostmcp\audit.log`). Kill-switch: поставь `host_access: "off"` и
-`use` заново; сессионно гасится кнопкой/plugin-командой отключения —
-watchdog не воскресит при `off`.
+`%TEMP%\rdm-hostmcp\audit.log`). Kill-switch: `python home/devbox.py
+host-access disable` (или пункт трея «Выключить host-access») — эквивалент
+ручной правки `host_access: "off"` + `use` заново; watchdog не воскресит
+поверхность при `off`.
 
 ## 11. Ingress: один вход на все эндпоинты
 
@@ -332,7 +338,7 @@ watchdog не воскресит при `off`.
   шлюза (`gateway listen <порт>`). Approvals-флоу нет — только allowlist-политика.
 - `cockpit` — поднимает локальный UI (127.0.0.1, наружу не роутится) и печатает
   одноразовый URL; процесс принадлежит procman и переживает выход из трея.
-- `use` дополнительно: валидация профиля R1–R33 fail-fast; рендер
+- `use` дополнительно: валидация профиля R1–R45 fail-fast; рендер
   `OPENCODE_MCP_PERMISSIONS` из `$Mode` (readonly/standard/full); gitleaks
   скан секретов проекта в фоне (отчёт `%TEMP%\rdm-host\gitleaks-<profile>.json`,
   doctor показывает WARN/PASS; `SKIP_GITLEAKS=1` отключает);

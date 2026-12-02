@@ -557,7 +557,7 @@ def test_probe_ports_live_probes_gateway_port(monkeypatch):
     monkeypatch.setattr(netprobe, "can_connect", fake_can_connect)
     api.invalidate_status_cache()
 
-    result = api._probe_ports_live(0, None, 8794)
+    result = api._probe_ports_live(0, None, 8794, None)
 
     assert result["gateway"] is True
     assert 8794 in probed
@@ -571,7 +571,7 @@ def test_probe_ports_live_omits_gateway_without_port(monkeypatch):
     monkeypatch.setattr(netprobe, "can_connect", lambda port, timeout=1.0: True)
     api.invalidate_status_cache()
 
-    result = api._probe_ports_live(0, None, None)
+    result = api._probe_ports_live(0, None, None, None)
 
     assert "gateway" not in result
     api.invalidate_status_cache()
@@ -582,7 +582,9 @@ def test_probe_ports_cache_key_includes_gateway_port(monkeypatch):
 
     calls: list[tuple[int, int | None, int | None]] = []
 
-    def fake_live(port: int, runner_port: int | None, gateway_port: int | None) -> dict[str, bool | None]:
+    def fake_live(
+        port: int, runner_port: int | None, gateway_port: int | None, hostmcp_port: int | None = None
+    ) -> dict[str, bool | None]:
         calls.append((port, runner_port, gateway_port))
         return {}
 
@@ -594,6 +596,42 @@ def test_probe_ports_cache_key_includes_gateway_port(monkeypatch):
     api._probe_ports(0, None, None)
 
     assert calls == [(0, None, 8794), (0, None, None)]
+    api.invalidate_status_cache()
+
+
+def test_probe_ports_live_probes_hostmcp_proxy_and_backend(monkeypatch):
+    from rdm import netprobe
+    from rdm.ui import api
+
+    probed: list[int] = []
+
+    def fake_can_connect(port: int, timeout: float = 1.0) -> bool:
+        probed.append(port)
+        return True
+
+    monkeypatch.setattr(netprobe, "can_connect", fake_can_connect)
+    api.invalidate_status_cache()
+
+    result = api._probe_ports_live(0, None, None, 8801)
+
+    assert result["hostmcp"] is True
+    assert result["hostmcp_backend"] is True
+    assert 8801 in probed
+    assert 8802 in probed
+    api.invalidate_status_cache()
+
+
+def test_probe_ports_live_omits_hostmcp_without_port(monkeypatch):
+    from rdm import netprobe
+    from rdm.ui import api
+
+    monkeypatch.setattr(netprobe, "can_connect", lambda port, timeout=1.0: True)
+    api.invalidate_status_cache()
+
+    result = api._probe_ports_live(0, None, None, None)
+
+    assert "hostmcp" not in result
+    assert "hostmcp_backend" not in result
     api.invalidate_status_cache()
 
 
@@ -624,7 +662,9 @@ def test_build_status_probes_gateway_for_exposed_profile(monkeypatch, tmp_path):
     )
     captured: list[tuple[int, int | None, int | None]] = []
 
-    def fake_probe_ports(port: int, runner_port: int | None, gateway_port: int | None) -> dict[str, bool | None]:
+    def fake_probe_ports(
+        port: int, runner_port: int | None, gateway_port: int | None, hostmcp_port: int | None = None
+    ) -> dict[str, bool | None]:
         captured.append((port, runner_port, gateway_port))
         return {"cockpit": True, "ingress": True, "bridge": True, "gateway": True}
 
@@ -649,7 +689,9 @@ def test_build_status_skips_gateway_probe_without_exposed(monkeypatch, tmp_path)
     )
     captured: list[tuple[int, int | None, int | None]] = []
 
-    def fake_probe_ports(port: int, runner_port: int | None, gateway_port: int | None) -> dict[str, bool | None]:
+    def fake_probe_ports(
+        port: int, runner_port: int | None, gateway_port: int | None, hostmcp_port: int | None = None
+    ) -> dict[str, bool | None]:
         captured.append((port, runner_port, gateway_port))
         return {"cockpit": True, "ingress": True, "bridge": True}
 

@@ -45,6 +45,7 @@ def test_entries_cover_every_registered_key() -> None:
         "VLESS_SUB_URL",
         "JOB_TIMEOUT_SECONDS",
         "RUNTIME",
+        "RUNTIME_EFFECTIVE",
         "WSL_DISTRO",
         "OPENCODE_MCP_PERMISSIONS",
         "TUNNEL_TAIL",

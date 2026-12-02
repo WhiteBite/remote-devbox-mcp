@@ -25,3 +25,41 @@
 
 Примечание: `webfetch` — permission-gated; по умолчанию уходит в
 `awaiting_permission`, как мутации.
+
+## Условные тулы: host-access (host\_\*), отдельный MCP на машине оператора
+
+Эти тулы **не входят** в 16 тулов моста и существуют только когда оператор
+включил host-access в профиле (`python home/devbox.py host-access enable diag|admin`)
+— отдельный streamable-http MCP на `<INGRESS>/p/<host_mcp_port>/mcp` (порт по
+умолчанию 8801) с собственным bearer `HOSTMCP_TOKEN`. Список живых тулов — в
+секции `host_access` манифеста `/p/9000/manifest.json`; вызовы — обычный MCP
+`call` через отдельный конфиг, без джоб-протокола. Операционные правила (UAC,
+dry-run, запрет ретрай-лупов, kill-switch) — `arena/AGENT_INSTRUCTIONS.md` §1.5,
+они обязательны.
+
+Тир `diag` (read-only, 8 тулов):
+
+| Тул | Назначение |
+|---|---|
+| `host_system_info` | сводка о машине: ОС, uptime, память, CPU |
+| `host_disk_usage` | занятость дисков |
+| `host_processes` | топ процессов (top, name_filter) |
+| `host_services` | службы Windows (name_filter, state) |
+| `host_net_summary` | сводка сетевого состояния хоста |
+| `host_net_test` | ping/TCP-проверка цели (target, count) |
+| `host_net_listeners` | слушающие порты хоста |
+| `host_file_read` | чтение файла с хоста из узкого allowlist (drivers\\etc, проект, audit-логи) |
+
+Тир `admin` добавляет (5 тулов; каждый считается shell-equivalent):
+
+| Тул | Назначение |
+|---|---|
+| `host_package_search` | поиск пакета в официальном source winget |
+| `host_package_install` | установка пакета winget по точному id; может поднять UAC |
+| `host_package_remove` | удаление пакета winget по точному id |
+| `host_clean_temp` | очистка %TEMP% старше N дней; workflow — всегда сначала dry_run=true |
+| `host_service_control` | start/stop/restart службы; критические службы отклоняются denylist'ом |
+
+Полного shell здесь нет намеренно: каждый тул — фиксированная операция с
+валидированными аргументами. Если поверхность выключена (off или kill-switch),
+тулов нет вовсе — исчезнувший endpoint не обходится (AGENT_INSTRUCTIONS §1.5, §8).

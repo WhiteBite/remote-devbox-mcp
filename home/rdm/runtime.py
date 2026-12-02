@@ -27,7 +27,9 @@ import time
 
 from rdm import docker, hostos, procman
 
-BRIDGE_REPO = "https://github.com/nmt3325/notioncode.git"
+# Зеркало в контролируемом org: апстрим nmt3325/notioncode проверен как MIT
+# 2026-12-02 и запинен снапшотом в WhiteBite/notioncode-bridge-mirror.
+BRIDGE_REPO = "https://github.com/WhiteBite/notioncode-bridge-mirror.git"
 BRIDGE_COMMIT = "4a6e45c58ecd2aad47f867aea35e0e8aaf9bac15"
 BRIDGE_PORT = 8787
 TOOLBOX_MARKER = "start:http"
@@ -63,6 +65,9 @@ def _run_quiet(
             errors="replace",
             timeout=timeout,
             cwd=str(cwd) if cwd is not None else None,
+            # git/npm/wsl наследуют только operational-whitelist: postinstall и
+            # helper'ы не должны видеть токены родительского процесса.
+            env=procman._base_child_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return subprocess.CompletedProcess(argv, 127, "", "spawn failed")
@@ -93,6 +98,7 @@ def wsl_distros() -> list[str]:
             ["wsl", "-l", "-q"],
             capture_output=True,
             timeout=10,
+            env=procman._base_child_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -329,6 +335,7 @@ class DockerBackend:
                 argv,
                 stdout_path=log_root / f"gitleaks-{name}.out",
                 stderr_path=log_root / f"gitleaks-{name}.err",
+                env=procman._base_child_env(),
             )
         except OSError:
             pass
@@ -443,14 +450,83 @@ class HostBackend:
     def _install_marker(self) -> pathlib.Path:
         return self.bridge_dir / ".install-ok"
 
-    def _bridge_installed(self) -> bool:
-        # Маркер пишется только после ВСЕХ шагов: раньше package.json клонированного
-        # репо засчитывался как «установлено», и упавший первый install навсегда
-        # блокировал повторную установку.
+    def _git_bridge(self, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        git = _host_bin("git") or "git"
+        return _run_quiet([git, "-C", str(self.bridge_dir), *args], timeout=timeout)
+
+    def _ensure_marker_excluded(self) -> None:
+        """`.install-ok` — локальная метка, не часть upstream tree.
+
+        Без исключения сама метка делала бы `git status --porcelain` грязным и
+        provenance-гейт бесконечно переустанавливал мост.
+        """
+        info = self.bridge_dir / ".git" / "info"
+        exclude = info / "exclude"
         try:
-            return self._install_marker().read_text(encoding="utf-8").strip() == BRIDGE_COMMIT
+            info.mkdir(parents=True, exist_ok=True)
+            text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            if ".install-ok" not in text.splitlines():
+                with open(exclude, "a", encoding="utf-8") as handle:
+                    handle.write(("\n" if text and not text.endswith("\n") else "") + ".install-ok\n")
+        except OSError:
+            pass
+
+    def _bridge_provenance_error(self) -> str:
+        """Пусто, если checkout точно соответствует pinned mirror+commit и чист.
+
+        Маркер `.install-ok` означает только «npm ci/build уже делали»; он никогда
+        не заменяет provenance-проверку supply chain.
+        """
+        if not (self.bridge_dir / ".git").exists():
+            return "отсутствует .git"
+        remote = self._git_bridge("remote", "get-url", "origin")
+        if remote.returncode != 0 or remote.stdout.strip() != BRIDGE_REPO:
+            return f"origin mismatch: {remote.stdout.strip() or 'unavailable'}"
+        head = self._git_bridge("rev-parse", "HEAD")
+        if head.returncode != 0 or head.stdout.strip() != BRIDGE_COMMIT:
+            return f"HEAD mismatch: {head.stdout.strip() or 'unavailable'}"
+        self._ensure_marker_excluded()
+        dirty = self._git_bridge("status", "--porcelain")
+        if dirty.returncode != 0 or dirty.stdout.strip():
+            return "working tree dirty"
+        return ""
+
+    def _repair_bridge_checkout(self) -> bool:
+        """Вернуть существующий клон на pinned commit; чужой origin не трогаем."""
+        if not (self.bridge_dir / ".git").exists():
+            return True
+        remote = self._git_bridge("remote", "get-url", "origin")
+        if remote.returncode != 0 or remote.stdout.strip() != BRIDGE_REPO:
+            print(
+                "host runtime: bridge origin mismatch "
+                f"({remote.stdout.strip() or 'unavailable'} != {BRIDGE_REPO}); "
+                "каталог не перезаписываю автоматически",
+                file=sys.stderr,
+            )
+            return False
+        # fetch по SHA не гарантирован сервером, но для зеркала pinned commit
+        # находится на main; обычного fetch достаточно, а локальный fast path
+        # просто не упадёт при отсутствии сети.
+        self._git_bridge("fetch", "origin", "main", timeout=120)
+        for argv in (
+            ("reset", "--hard", BRIDGE_COMMIT),
+            ("clean", "-fd"),
+        ):
+            result = self._git_bridge(*argv, timeout=120)
+            if result.returncode != 0:
+                print(f"host runtime: bridge repair failed: git {' '.join(argv)}", file=sys.stderr)
+                return False
+        self._ensure_marker_excluded()
+        return True
+
+    def _bridge_installed(self) -> bool:
+        # Маркер пишется только после ВСЕХ npm-шагов, но даже валидный маркер
+        # пропускает лишь npm ci/build — provenance проверяется всегда.
+        try:
+            marker_ok = self._install_marker().read_text(encoding="utf-8").strip() == BRIDGE_COMMIT
         except OSError:
             return False
+        return marker_ok and not self._bridge_provenance_error()
 
     def _install_bridge(self) -> bool:
         git = _host_bin("git")
@@ -463,11 +539,16 @@ class HostBackend:
         # процесса devbox и «успешно» собирали не тот проект. clone пропускаем,
         # если каталог уже склонирован — повторный install идёт идемпотентно.
         cloned = (self.bridge_dir / ".git").exists()
-        steps: list[tuple[list[str], pathlib.Path | None]] = []
-        if not cloned:
-            steps.append(([git, "clone", BRIDGE_REPO, str(self.bridge_dir)], None))
-        steps.append(([git, "-C", str(self.bridge_dir), "checkout", BRIDGE_COMMIT], None))
-        steps += [
+        if cloned:
+            if not self._repair_bridge_checkout():
+                return False
+        else:
+            result = _run_quiet([git, "clone", BRIDGE_REPO, str(self.bridge_dir)], timeout=900)
+            if result.returncode != 0 or not self._repair_bridge_checkout():
+                print(f"host runtime: bridge clone/repair failed: {result.stderr.strip()[:400]}", file=sys.stderr)
+                self._install_marker().unlink(missing_ok=True)
+                return False
+        steps: list[tuple[list[str], pathlib.Path | None]] = [
             ([npm, "ci"], self.bridge_dir),
             ([npm, "run", "build"], self.bridge_dir),
             ([npm, "run", "setup:native"], self.bridge_dir),
@@ -482,6 +563,11 @@ class HostBackend:
         try:
             self._install_marker().write_text(BRIDGE_COMMIT + "\n", encoding="utf-8")
         except OSError:
+            return False
+        provenance_error = self._bridge_provenance_error()
+        if provenance_error:
+            print(f"host runtime: bridge provenance failed after install: {provenance_error}", file=sys.stderr)
+            self._install_marker().unlink(missing_ok=True)
             return False
         return True
 
@@ -659,7 +745,12 @@ class HostBackend:
             return 1
         log_dir = self._log_dir(service)
         marker = _RELAY_MARKER if service == "relay" else _TUNNEL_MARKER
-        pid = hostos.spawn(argv, stdout_path=log_dir / "stdout.log", stderr_path=log_dir / "stderr.log")
+        pid = hostos.spawn(
+            argv,
+            stdout_path=log_dir / "stdout.log",
+            stderr_path=log_dir / "stderr.log",
+            env=procman._base_child_env(),
+        )
         procman._write_entries(self._pids(service), [(pid, hostos.create_time(pid), marker)])
         return 0
 
@@ -703,6 +794,7 @@ class HostBackend:
                 argv,
                 stdout_path=log_root / f"gitleaks-{name}.out",
                 stderr_path=log_root / f"gitleaks-{name}.err",
+                env=procman._base_child_env(),
             )
         except OSError:
             pass
@@ -741,19 +833,37 @@ class WslBackend(HostBackend):
         return normalized
 
     def _bridge_installed(self) -> bool:
-        # тильда разворачивается только внутри bash — через -c, не прямым exec
-        return self._wsl("bash", "-c", "test -f ~/.devbox/bridge/package.json").returncode == 0
+        # Как у host-backend: marker пропускает только npm ci/build, provenance
+        # (origin + pinned HEAD + чистое дерево) проверяется при каждом старте.
+        script = (
+            "cd ~/.devbox/bridge 2>/dev/null && "
+            f"test \"$(cat .install-ok 2>/dev/null)\" = {shlex.quote(BRIDGE_COMMIT)} && "
+            f"test \"$(git remote get-url origin 2>/dev/null)\" = {shlex.quote(BRIDGE_REPO)} && "
+            f"test \"$(git rev-parse HEAD 2>/dev/null)\" = {shlex.quote(BRIDGE_COMMIT)} && "
+            "test -z \"$(git status --porcelain 2>/dev/null)\""
+        )
+        return self._wsl("bash", "-c", script).returncode == 0
 
     def _install_bridge(self) -> bool:
         script = (
-            "mkdir -p ~/.devbox && "
-            f"git clone {BRIDGE_REPO} ~/.devbox/bridge && "
-            f"cd ~/.devbox/bridge && git checkout {BRIDGE_COMMIT} && "
-            "npm ci && npm run build && npm run setup:native"
+            "set -e; "
+            "mkdir -p ~/.devbox; "
+            "if [ ! -d ~/.devbox/bridge/.git ]; then "
+            f"git clone {shlex.quote(BRIDGE_REPO)} ~/.devbox/bridge; "
+            "fi; "
+            "cd ~/.devbox/bridge; "
+            f"if [ \"$(git remote get-url origin)\" != {shlex.quote(BRIDGE_REPO)} ]; then "
+            "echo 'bridge origin mismatch' >&2; exit 1; fi; "
+            "git fetch origin main >/dev/null 2>&1 || true; "
+            f"git reset --hard {shlex.quote(BRIDGE_COMMIT)}; git clean -fd; "
+            "grep -qxF '.install-ok' .git/info/exclude 2>/dev/null || echo '.install-ok' >> .git/info/exclude; "
+            "npm ci; npm run build; npm run setup:native; "
+            f"printf '%s\\n' {shlex.quote(BRIDGE_COMMIT)} > .install-ok; "
+            "test -z \"$(git status --porcelain)\""
         )
         result = self._wsl("bash", "-lc", script, timeout=900)
         if result.returncode != 0:
-            print(f"wsl runtime: bridge install failed: {result.stderr.strip()[:400]}", file=sys.stderr)
+            print(f"wsl runtime: bridge install/provenance failed: {result.stderr.strip()[:400]}", file=sys.stderr)
             return False
         return True
 
@@ -781,6 +891,7 @@ class WslBackend(HostBackend):
             ["wsl", "-d", self.distro, "--", "bash", "-c", script],
             stdout_path=log_dir / "stdout.log",
             stderr_path=log_dir / "stderr.log",
+            env=procman._base_child_env(),
         )
         procman._write_entries(self._pids("toolbox"), [(pid, hostos.create_time(pid), "wsl")])
         return 0
@@ -798,7 +909,18 @@ class WslBackend(HostBackend):
     def toolbox_stop(self) -> None:
         linux_pid = self._linux_pid()
         if linux_pid is not None:
-            self._wsl("kill", str(linux_pid))
+            # npm — тонкий launcher: без детей node/bun продолжали держать :8787.
+            # WSL не даёт надёжно отобразить linux pgid на Windows-процесс, поэтому
+            # best-effort: сначала дети, затем сам pid и escalation в KILL.
+            script = (
+                f"pid={linux_pid}; "
+                "pkill -TERM -P \"$pid\" 2>/dev/null || true; "
+                "kill -TERM \"$pid\" 2>/dev/null || true; "
+                "sleep 1; "
+                "pkill -KILL -P \"$pid\" 2>/dev/null || true; "
+                "kill -KILL \"$pid\" 2>/dev/null || true"
+            )
+            self._wsl("bash", "-c", script)
         procman.stop_daemon(self._pids("toolbox"), "wsl")
 
     def _wsl_stdin(self, script: str, input_text: str) -> subprocess.CompletedProcess[str]:
@@ -811,6 +933,7 @@ class WslBackend(HostBackend):
                 encoding="utf-8",
                 errors="replace",
                 timeout=120,
+                env=procman._base_child_env(),
             )
         except (OSError, subprocess.SubprocessError):
             return subprocess.CompletedProcess([], 127, "", "spawn failed")

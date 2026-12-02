@@ -132,6 +132,7 @@ class Profile:
     runner_port: int | None = None
     host_access: str = "off"
     host_mcp_port: int | None = None
+    host_shell_enabled: bool = False
     allowed_ports: tuple[int, ...] = ()
     port_ranges: tuple[tuple[int, int], ...] = ()
     port_deny: tuple[int, ...] = ()
@@ -155,6 +156,7 @@ _TOP_KEYS = {
     "runnerport": "runner_port",
     "hostaccess": "host_access",
     "hostmcpport": "host_mcp_port",
+    "hostshellenabled": "host_shell_enabled",
     "allowedports": "allowed_ports",
     "portranges": "port_ranges",
     "portdeny": "port_deny",
@@ -216,6 +218,13 @@ def _fields(raw: object, table: Mapping[str, str], where: str) -> dict[str, obje
 def _str(values: Mapping[str, object], key: str, default: str = "") -> str:
     value = values.get(key, default)
     return value if isinstance(value, str) else str(value)
+
+
+def _bool(values: Mapping[str, object], key: str, default: bool = False) -> bool:
+    value = values.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key}: ожидался bool")
+    return value
 
 
 def _int(value: object) -> int:
@@ -328,6 +337,7 @@ def _build(values: Mapping[str, object]) -> Profile:
         runner_commands=tuple(_runner(item) for item in _seq(values, "runner_commands")),
         runner_port=_opt_int(values, "runner_port"),
         host_access=_str(values, "host_access", "off").lower(),
+        host_shell_enabled=_bool(values, "host_shell_enabled"),
         host_mcp_port=_opt_int(values, "host_mcp_port"),
         allowed_ports=tuple(_int(item) for item in _seq(values, "allowed_ports")),
         port_ranges=tuple(_port_range(item) for item in _seq(values, "port_ranges")),
@@ -364,7 +374,7 @@ def write_raw(path: str | os.PathLike[str], data: dict) -> None:
 
 def validate(profile: Profile) -> list[str]:
     # отложенный импорт: ports импортирует profiles на уровне модуля
-    from rdm.ports import COCKPIT_PORT, DEFAULT_GATEWAY_PORT, DEFAULT_HOSTMCP_PORT
+    from rdm.ports import COCKPIT_PORT, DEFAULT_GATEWAY_PORT, DEFAULT_HOSTMCP_PORT, INGRESS_PORT
 
     problems: list[str] = []
     if not profile.project_dir:
@@ -461,6 +471,8 @@ def validate(profile: Profile) -> list[str]:
     if host_access not in ("off", "diag", "admin"):
         problems.append("R42: $HostAccess должен быть off, diag или admin")
     hostmcp_port = profile.host_mcp_port
+    if profile.host_shell_enabled and host_access != "admin":
+        problems.append("R46: host_shell_enabled требует host_access=admin")
     if host_access != "off" and hostmcp_port is not None and not 1 <= hostmcp_port <= 65534:
         # bearer-сервис hostmcp занимает ПАРУ портов (port и port+1 backend),
         # поэтому 65535 недопустим — backend не влезает в диапазон
@@ -603,6 +615,7 @@ def validate(profile: Profile) -> list[str]:
             BRIDGE_PORT: f"портом моста {BRIDGE_PORT}",
             BRIDGE_PORT + 1: f"портом моста {BRIDGE_PORT}",
             COCKPIT_PORT: f"cockpit-портом {COCKPIT_PORT}",
+            INGRESS_PORT: f"ingress-портом {INGRESS_PORT}",
         }
         if runner_port:
             occupied[runner_port] = f"runner-портом {runner_port}"

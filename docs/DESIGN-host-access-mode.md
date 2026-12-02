@@ -239,7 +239,7 @@ Auto-детект docker: одна быстрая проверка daemon-pipe �
   package_search/install/remove (winget), clean_temp (dry-run по умолчанию),
   service_control (sc.exe);
 - профиль: `host_access: off|diag|admin` (дефолт off), `host_mcp_port`
-  (дефолт 8801), валидация R42/R43. Поле называется **`host_access`, а не
+  (дефолт 8801), валидация R42–R45. Поле называется **`host_access`, а не
   `agent_surface`** — лестница agent_surface (sandbox/host/hybrid) из §2
   НЕ реализована и остаётся идеей;
 - wiring: `ports.with_hostmcp_service` добавляет bearer host-service,
@@ -254,12 +254,15 @@ Auto-детект docker: одна быстрая проверка daemon-pipe �
   (AGENTS.md агента + chat_block строки `HOST_MCP_URL`/`HOSTMCP_TOKEN`)
   рекламируют tier, endpoint, список тулов и предупреждение об отсутствии
   изоляции; `connection_payload` несёт endpoint `host-access`;
-- cockpit: плитка host-access в hero (tier-бейдж off/diag/admin, живость),
+- cockpit: плитка host-access в hero (tier-бейдж off/diag/admin, живая
+  проба портов: auth-proxy + backend через `_probe_ports` статуса),
   секция host_access в structured-представлении манифеста, источник логов
   `hostmcp` в log river;
+- трей: индикатор текущего тира в меню + kill-switch пункт «Выключить
+  host-access» (вызывает `devbox.py host-access disable`);
 - аудит каждого вызова (hash-chain, формат runner), redact секретов:
-  путь **переезжает** из `%TEMP%dm-hostmcpudit.log` в
-  `%LOCALAPPDATA%dm-hostmcpudit.log`; cockpit читает оба (LOCALAPPDATA
+  путь **переезжает** из `%TEMP%\rdm-hostmcp\audit.log` в
+  `%LOCALAPPDATA%\rdm-hostmcp\audit.log`; cockpit читает оба (LOCALAPPDATA
   приоритетно, TEMP — фолбэк для старых логов);
 - агент-facing документация: ARENA.md §8, SKILL.md (host-access rules),
   arena/AGENT_INSTRUCTIONS.md §1.5 + таблица ошибок (UAC-таймаут, winget
@@ -267,8 +270,13 @@ Auto-детект docker: одна быстрая проверка daemon-pipe �
 - тесты: `tests/unit/test_hostmcp.py` — tier split, инъекции валидации,
   wiring, манифест/handoff.
 
-Не сделано / открыто: tier 3 shell (под вопросом — см. решение 1: без shell
-модель целостнее), pending-approval очередь (отменена решением 1),
+В работе (параллельная волна, не финализировано): CLI `devbox.py
+host-access enable diag|admin / disable / status` как первичный путь
+включения/kill-switch (сейчас enable — правка профиля + `use`); tier 3
+shell — в реализации, статус не финализирован (см. решение 1: без shell
+модель целостнее).
+
+Не сделано / открыто: pending-approval очередь (отменена решением 1),
 allowlist корней для file_read, OS-адаптеры (Windows-only), hybrid-режим
 как явная лестница surface, auto-детект docker с честным статусом
 «sandbox недоступен» из §2.

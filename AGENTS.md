@@ -78,7 +78,7 @@ then `tray.cmd`.
   показывает живые loopback-порты.
 - Новый проект: скопировать `projects/_template.json`, задать `project_dir`, `toolchain`,
   `host_services`/`runner_commands` и диапазоны портов; `devbox.py use <имя>` валидирует
-  профиль (R1–R33) fail-fast. Профили ищутся в `$RDM_PROJECTS_DIR` → `~/.devbox/projects/`
+  профиль (R1–R45) fail-fast. Профили ищутся в `$RDM_PROJECTS_DIR` → `~/.devbox/projects/`
   → `projects/` репо (fallback); `use` печатает каталог-источник.
 
 ## Discoverability (RDK)

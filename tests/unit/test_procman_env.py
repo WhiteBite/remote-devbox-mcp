@@ -125,3 +125,28 @@ def test_start_ingress_uses_explicit_env_without_inheriting_process_env(monkeypa
     assert env["INGRESS_TOKEN"] == "ingress-token"
     assert env["RDM_MANIFEST_PATH"].endswith("manifest.json")
     assert "SECRET_API_KEY" not in env
+
+
+def test_start_ui_and_watchdog_do_not_inherit_unrelated_secret_env(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(procman.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_UI_STATE_DIR", str(tmp_path / "ui-state"))
+    monkeypatch.setattr(procman, "_free_port", lambda port, extra_markers=(): None)
+    monkeypatch.setattr(procman.hostos, "create_time", lambda pid: 1.0)
+    monkeypatch.setattr(procman, "_owned", lambda pid, recorded, marker: True)
+    monkeypatch.setenv("SECRET_API_KEY", "must-not-leak")
+    spawned: list[dict[str, object]] = []
+
+    def fake_spawn(argv, **kwargs):
+        spawned.append({"argv": list(argv), **kwargs})
+        return 4000 + len(spawned)
+
+    monkeypatch.setattr(procman.hostos, "spawn", fake_spawn)
+    procman.start_ui({"MCP_BEARER_TOKEN": "needed"}, tmp_path)
+    procman.start_watchdog({"MCP_BEARER_TOKEN": "needed"}, tmp_path)
+
+    assert len(spawned) == 2
+    for item in spawned:
+        env = dict(item["env"])
+        assert env["MCP_BEARER_TOKEN"] == "needed"
+        assert "SECRET_API_KEY" not in env
+        assert "PATH" in env

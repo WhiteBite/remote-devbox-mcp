@@ -221,7 +221,8 @@ def test_manifest_runner_kill_tool_for_background():
 def test_manifest_bridge_tools_match_arena_tools_md():
     repo = pathlib.Path(__file__).resolve().parents[2]
     tools_md = (repo / "arena" / "TOOLS.md").read_text(encoding="utf-8")
-    documented = {line.split("`")[1] for line in tools_md.splitlines() if line.startswith("| `")}
+    canonical = tools_md.split("\n## ", 1)[0]
+    documented = {line.split("`")[1] for line in canonical.splitlines() if line.startswith("| `")}
 
     manifest = build_manifest(PROFILE, "example", "https://x", "standard")
 

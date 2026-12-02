@@ -196,3 +196,15 @@ def test_host_access_status_reports_proxy_and_backend_separately(
     assert result["proxy_alive"] is False
     assert result["backend_alive"] is False
     assert result["alive"] is False
+
+
+def test_profile_put_rejects_host_shell_enabled_change(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    profile_path, _ = _fixture(monkeypatch, tmp_path, host_access="admin")
+    data = json.loads(profile_path.read_text(encoding="utf-8"))
+    data["host_shell_enabled"] = True
+
+    result = service.profile_put("alpha", json.dumps(data))
+
+    assert result["valid"] is False
+    assert any("host_shell_enabled" in error for error in result["errors"])
+    assert "host_shell_enabled" not in json.loads(profile_path.read_text(encoding="utf-8"))

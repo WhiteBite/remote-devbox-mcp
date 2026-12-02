@@ -17,6 +17,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -699,6 +700,26 @@ def _host_access_value(data: dict[str, Any]) -> tuple[bool, str]:
     return found, value
 
 
+def _host_shell_value(data: dict[str, Any]) -> tuple[bool, bool]:
+    found = False
+    value = False
+    for key, raw in data.items():
+        if _norm_profile_key(key) == "hostshellenabled":
+            found = True
+            value = raw is True
+    return found, value
+
+
+def _raw_profile_host_shell(path: Path) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return _host_shell_value(data)[1]
+
+
 def _raw_profile_host_access(path: Path) -> str:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -731,6 +752,17 @@ def profile_put(name: str, json_text: str) -> dict[str, Any]:
                 "valid": False,
                 "errors": [
                     "host_access изменяется только через host_access_enable/host_access_disable; "
+                    "generic profile_put для этого поля запрещён"
+                ],
+            }
+    has_host_shell, incoming_shell = _host_shell_value(data)
+    if has_host_shell:
+        current_shell = _raw_profile_host_shell(path) if existed else False
+        if incoming_shell != current_shell:
+            return {
+                "valid": False,
+                "errors": [
+                    "host_shell_enabled изменяется только ручной правкой JSON-профиля оператором; "
                     "generic profile_put для этого поля запрещён"
                 ],
             }
@@ -937,7 +969,18 @@ def _write_profile_host_access(path: Path, tier: str) -> None:
         if _norm_profile_key(candidate) == "hostaccess":
             del data[candidate]
     data["host_access"] = tier
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # Kill-switch не должен зависеть от валидности остального профиля, поэтому
+    # не profiles.write_raw; но сама запись обязана быть atomic: crash посередине
+    # write_text раньше оставлял усечённый JSON и ломал последующий use.
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _ensure_hostmcp_token(rdm: Any, *, rotate: bool = False) -> str:
@@ -955,20 +998,24 @@ def _hostmcp_port(rdm: Any, profile: Any) -> int:
 
 
 def _kill_hostmcp_processes(rdm: Any, port: int) -> list[int]:
-    """Остановить только host-mcp backend и его auth-proxy на port/port+1."""
-    killed: list[int] = []
-    for busy in (port, port + 1):
-        pid = rdm.hostos.find_pid_by_port(busy)
-        if pid is None or pid in killed:
-            continue
-        if (
-            rdm.hostos.cmdline_matches(pid, "host-mcp.py")
-            or rdm.hostos.cmdline_matches(pid, " hostmcp")
-            or rdm.hostos.cmdline_matches(pid, "proxy")
-        ):
-            rdm.hostos.kill_tree(pid)
-            killed.append(pid)
-    return killed
+    """Делегат procman: lifecycle host-mcp принадлежит rdm.procman."""
+    return rdm.procman.kill_hostmcp_processes(port)
+
+
+def _hostmcp_stopped(rdm: Any, port: int) -> bool:
+    """Подтверждение kill-switch: оба служебных порта закрыты, не только kill отправлен."""
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not rdm.netprobe.can_connect(port, timeout=0.3) and not rdm.netprobe.can_connect(port + 1, timeout=0.3):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _host_access_lock(rdm: Any):
+    # Тот же lock, что у CLI/watchdog: иначе watchdog может пересоздать host-mcp
+    # в окне между kill и записью host_access=off.
+    return rdm.hostos.action_lock(rdm.procman.action_lock_path(), timeout=10.0)
 
 
 def host_access_status() -> dict[str, Any]:
@@ -998,32 +1045,47 @@ def host_access_status() -> dict[str, Any]:
 
 
 def host_access_restart() -> dict[str, Any]:
-    """Только убить процессы host-mcp; watchdog/use может поднять их снова."""
+    """Перезапуск включённого host-mcp; при host_access=off отказывает fail-closed."""
     rdm = _rdm()
     _, _, _, profile = _active_profile_parts(rdm)
+    tier = (profile.host_access if profile else "off") or "off"
+    if tier == "off":
+        return {
+            "accepted": False,
+            "restarted": False,
+            "reason": "host_access=off; restart отклонён, используй host_access_enable",
+        }
     port = _hostmcp_port(rdm, profile)
-    killed = _kill_hostmcp_processes(rdm, port)
+    with _host_access_lock(rdm):
+        killed = _kill_hostmcp_processes(rdm, port)
     return {
+        "accepted": True,
         "killed": killed,
         "port": port,
-        "note": "watchdog может перезапустить host-mcp, потому что host_access остаётся включённым",
+        "note": "watchdog может перезапустить host-mcp с текущим tier; disable так не обходится",
     }
 
 
 def host_access_disable() -> dict[str, Any]:
-    """Настоящий kill-switch: профиль off, процессы убиты, HOSTMCP_TOKEN ротирован."""
+    """Настоящий kill-switch: профиль off, процессы убиты, порт проверен, токен ротирован."""
     rdm = _rdm()
     _, name, path, profile = _active_profile_parts(rdm)
     port = _hostmcp_port(rdm, profile)
-    _write_profile_host_access(path, "off")
-    killed = _kill_hostmcp_processes(rdm, port)
-    token = _ensure_hostmcp_token(rdm, rotate=True)
+    with _host_access_lock(rdm):
+        # Сначала durable off: даже если kill/rotation упадёт, watchdog не должен
+        # реанимировать surface. Затем kill, ротация bearer и явная верификация.
+        _write_profile_host_access(path, "off")
+        killed = _kill_hostmcp_processes(rdm, port)
+        token = _ensure_hostmcp_token(rdm, rotate=True)
+        stopped = _hostmcp_stopped(rdm, port)
     return {
         "disabled": True,
         "profile": name,
         "killed": killed,
         "port": port,
         "token_rotated": bool(token),
+        "verified_stopped": stopped,
+        "warning": "" if stopped else "порт host-mcp всё ещё отвечает; профиль off и токен ротирован, проверь процессы",
         "note": "host_access=off записан в активный профиль; watchdog не должен восстановить host-mcp",
     }
 
@@ -1047,18 +1109,25 @@ def host_access_enable(tier: str, confirm: bool = False) -> dict[str, Any]:
     if _queue is not None and _queue.busy():
         return {"accepted": False, "reason": "another action is already running"}
     _, name, path, profile = _active_profile_parts(rdm)
-    _write_profile_host_access(path, normalized)
-    extra: dict[str, Any] = {}
-    if normalized != "off":
-        _ensure_hostmcp_token(rdm)
-    else:
-        # off через официальный flow тоже гасит текущие процессы немедленно;
-        # queued apply_use затем уберёт hostmcp-порт из env/manifest/ingress.
-        port = _hostmcp_port(rdm, profile)
-        extra = {
-            "killed": _kill_hostmcp_processes(rdm, port),
-            "token_rotated": bool(_ensure_hostmcp_token(rdm, rotate=True)),
-        }
+    previous_tier = ((profile.host_access if profile else "off") or "off").lower()
+    with _host_access_lock(rdm):
+        _write_profile_host_access(path, normalized)
+        extra: dict[str, Any] = {}
+        if normalized != "off":
+            # Любая смена tier — смена privilege boundary: bearer ротируется, чтобы
+            # diag-токен не продолжал жить после повышения/понижения полномочий.
+            rotate = previous_tier != normalized
+            token = _ensure_hostmcp_token(rdm, rotate=rotate)
+            extra["token_rotated"] = rotate and bool(token)
+        else:
+            # off через официальный flow тоже гасит текущие процессы немедленно;
+            # queued apply_use затем уберёт hostmcp-порт из env/manifest/ingress.
+            port = _hostmcp_port(rdm, profile)
+            extra = {
+                "killed": _kill_hostmcp_processes(rdm, port),
+                "token_rotated": bool(_ensure_hostmcp_token(rdm, rotate=True)),
+                "verified_stopped": _hostmcp_stopped(rdm, port),
+            }
     result = _queue_submit("apply_use", name)
     result.update({"tier": normalized, "profile": name, **extra})
     if not result.get("accepted"):

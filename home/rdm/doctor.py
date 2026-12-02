@@ -97,6 +97,31 @@ def _gateway_check(profile: profiles.Profile, report: _Report) -> None:
     report.check(f"gateway listen {port}", listening, "devbox.py use <имя> перезапустит gateway")
 
 
+def _hostmcp_check(profile: profiles.Profile, report: _Report) -> None:
+    if profile.host_access == "off":
+        return
+    port = profile.host_mcp_port or ports.DEFAULT_HOSTMCP_PORT
+    proxy = netprobe.can_connect(port)
+    backend = netprobe.can_connect(port + 1)
+    report.check(
+        f"hostmcp listen {port}/{port + 1}",
+        proxy and backend,
+        "devbox.py host-access disable && devbox.py host-access enable <tier> или devbox.py use <имя>",
+    )
+
+
+def _runtime_drift_check(env_map: dict[str, str], report: _Report) -> None:
+    pinned = (env_map.get("RUNTIME_EFFECTIVE") or "").strip().lower()
+    if pinned not in ("docker", "podman", "wsl", "host"):
+        return
+    fresh = runtime._resolve_fresh(env_map)
+    report.check(
+        f"runtime pin {pinned}",
+        fresh == pinned or fresh == "unavailable",
+        f"свежий резолв runtime={fresh}; выполни devbox.py down && devbox.py start для миграции",
+    )
+
+
 def _ui_port_check(profile: profiles.Profile, report: _Report) -> None:
     if profile.ui_port is None:
         return
@@ -230,6 +255,7 @@ def run(env_map: dict[str, str], compose_file: str | None = None, prober=None) -
     report = _Report()
     backend = runtime.backend_for(env_map, compose_file)
     runtime_name = backend.name
+    _runtime_drift_check(env_map, report)
     if runtime_name == "docker":
         report.check("docker engine", docker.run("info").returncode == 0, "Docker Desktop не запущен")
     elif runtime_name == "podman":
@@ -343,6 +369,7 @@ def run(env_map: dict[str, str], compose_file: str | None = None, prober=None) -
         _runner_check(profile, report)
         _ui_port_check(profile, report)
         _gateway_check(profile, report)
+        _hostmcp_check(profile, report)
         registry = _registry_ports(profile.project_dir)
         if registry is not None:
             _drift_warns(profile, registry)

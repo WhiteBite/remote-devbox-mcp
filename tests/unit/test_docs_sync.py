@@ -61,8 +61,12 @@ def _skill_exit_code_offenders(text, mod):
 
 
 def _tools_md_names(text):
+    # Канонический список моста — только первая таблица. Ниже TOOLS.md
+    # документирует conditional host-access surface; эти тулы не являются
+    # bridge_tools и не обязаны повторяться во всех onboarding-документах.
+    canonical = text.split("\n## ", 1)[0]
     names = []
-    for line in text.splitlines():
+    for line in canonical.splitlines():
         if not line.lstrip().startswith("|"):
             continue
         cells = line.split("|")

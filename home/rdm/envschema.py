@@ -84,6 +84,7 @@ _KEYS: tuple[EnvKey, ...] = (
     EnvKey("EGRESS_CONTAINER", "egress", restart="ingress", validate=_enum(_EGRESS_CONTAINERS)),
     EnvKey("VLESS_SUB_URL", "egress", secret=True, restart="ingress", validate=_optional_url),
     EnvKey("RUNTIME", "runtime", restart="stack", validate=_enum(_RUNTIMES)),
+    EnvKey("RUNTIME_EFFECTIVE", "managed", readonly=True),
     EnvKey("WSL_DISTRO", "runtime", restart="stack"),
     EnvKey("JOB_TIMEOUT_SECONDS", "runtime", restart="stack", validate=_job_timeout),
     EnvKey("OPENCODE_MCP_PERMISSIONS", "managed", readonly=True),

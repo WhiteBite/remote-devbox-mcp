@@ -251,8 +251,8 @@ Machine-readable rules:
 2. Tiers: `diag` = read-only diagnostics (`host_system_info`,
    `host_disk_usage`, `host_processes`, `host_services`, `host_net_summary`,
    `host_net_test`, `host_net_listeners`, `host_file_read`); `admin` = diag +
-   mutations (`host_package_search/install/remove`, `host_clean_temp`,
-   `host_service_control`). The active tier and exact tool list live in the
+   mutations (`host_package_search`, `host_package_install`,
+   `host_package_remove`, `host_clean_temp`, `host_service_control`). The active tier and exact tool list live in the
    `host_access` section of `/p/9000/manifest.json` — read it, do not guess.
 3. Mandatory workflows: `host_package_search` BEFORE any
    `host_package_install` (install by exact package id);

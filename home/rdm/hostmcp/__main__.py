@@ -26,9 +26,13 @@ HOSTMCP_TOKEN на каждом HTTP-запросе: proxy является пе
 """
 
 import hmac
+import ipaddress
 import json
 import os
 import re
+import secrets
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,8 +43,11 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
 from rdm import hostos
+from rdm.childproc import base_child_env
+from rdm.childproc import resolve as resolve_child_argv
 from rdm.redact import redact_text
 from rdm.runner.audit import _audit
+from rdm.runner.policy import _check_args, _check_cmd_shim
 
 if sys.platform == "win32":
     CREATE_NO_WINDOW = 0x08000000
@@ -61,7 +68,17 @@ _MUTATING_TOOLS = {
     "host_package_remove",
     "host_clean_temp",
     "host_service_control",
+    "host_shell_open",
+    "host_shell_exec",
+    "host_shell_close",
 }
+_SHELL_GRANTS: dict[str, float] = {}
+_SHELL_GRANTS_LOCK = threading.Lock()
+_SHELL_TTL_MAX_SECONDS = 3600
+_SHELL_TTL_DEFAULT_SECONDS = 1800
+_EXECUTABLE_RE = re.compile(r"^[^\x00-\x1f<>|]{1,260}$")
+
+
 _CRITICAL_SERVICES = {
     "windefend",
     "sense",
@@ -77,6 +94,30 @@ _CRITICAL_SERVICES = {
 # --- bearer-аутентификация backend'а --------------------------------------
 
 
+def _is_junction(path: Path) -> bool:
+    """Junction/reparse check, совместимый с Python 3.10.
+
+    `os.path.isjunction` появился только в 3.12; на Windows reparse point
+    надёжно виден через `st_file_attributes` (`FILE_ATTRIBUTE_REPARSE_POINT`).
+    На POSIX fallback — False, symlink отдельно ловит `os.path.islink`.
+    """
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        return bool(isjunction(path))
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(os.lstat(path).st_file_attributes & 0x400)
+    except (AttributeError, OSError):
+        return False
+
+
+def _token_digest(value: bytes) -> bytes:
+    import hashlib
+
+    return hashlib.sha256(value).digest()
+
+
 def _authorization_valid(header: str | None, token: str) -> bool:
     """Проверка Bearer без early-exit по значению токена.
 
@@ -87,7 +128,7 @@ def _authorization_valid(header: str | None, token: str) -> bool:
         return False
     supplied = header[7:].encode("utf-8", errors="surrogatepass")
     expected = token.encode("utf-8", errors="surrogatepass")
-    return bool(supplied) and hmac.compare_digest(supplied, expected)
+    return bool(supplied) and hmac.compare_digest(_token_digest(supplied), _token_digest(expected))
 
 
 class _BearerAuthASGI:
@@ -138,7 +179,7 @@ def build_http_app(mcp: MCPServer, port: int, token: str):
 # --- базовые утилиты ---------------------------------------------------------
 
 
-def _decode(data: bytes) -> str:
+def _decode_raw(data: bytes) -> str:
     """Консольные утилиты Windows пишут в OEM cp866, PowerShell с принудительным
     OutputEncoding — в UTF-8; пробуем UTF-8 и падаем на OEM.
 
@@ -167,6 +208,20 @@ def _decode(data: bytes) -> str:
         return data.decode("cp866" if sys.platform == "win32" else "latin-1", errors="replace")
 
 
+def _decode(data: bytes) -> str:
+    """Декодирование вывода плюс вырезание управляющих последовательностей.
+
+    Ответ MCP отображается агентом и иногда терминалом оператора; ANSI/OSC
+    из untrusted-вывода не должны перерисовывать экран или инжектить paste.
+    Сохраняем только tab/CR/LF, остальные C0/C1 и DEL заменяем на �.
+    """
+    text = _decode_raw(data)
+    return "".join(
+        ch if ch in "\t\r\n" or (ord(ch) >= 32 and not 0x7F <= ord(ch) <= 0x9F) else "�"
+        for ch in text
+    )
+
+
 def _system32_exe(name: str) -> str:
     """Абсолютный путь к системной утилите, чтобы не исполнить одноимённый бинарь
     из PATH; если файл неожиданно отсутствует — мягкий fallback на имя."""
@@ -174,6 +229,27 @@ def _system32_exe(name: str) -> str:
         return name[:-4] if name.lower().endswith(".exe") else name
     candidate = os.path.join((os.environ.get("SystemRoot") or r"C:\Windows"), "System32", name)
     return candidate if os.path.exists(candidate) else name
+
+
+def _winget_exe() -> str:
+    """Путь winget без доверия первому попавшемуся exe в PATH.
+
+    Пользовательский PATH может начинаться с writable-каталога; для installer
+    surface это trivial hijack. App execution alias живёт в per-user WindowsApps
+    и является поддерживаемой точкой входа; fallback на shutil.which оставлен
+    для машин, где alias отключен политикой.
+    """
+    if sys.platform != "win32":
+        return "winget"
+    local = os.environ.get("LOCALAPPDATA")
+    candidates = []
+    if local:
+        candidates.append(os.path.join(local, "Microsoft", "WindowsApps", "winget.exe"))
+    candidates.append(os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "WindowsApps", "winget.exe"))
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return shutil.which("winget.exe") or shutil.which("winget") or "winget"
 
 
 def _powershell_exe() -> str:
@@ -189,7 +265,7 @@ def _powershell_exe() -> str:
     return candidate if os.path.exists(candidate) else "powershell.exe"
 
 
-def _run(argv: list[str], timeout: int = 20) -> dict:
+def _run(argv: list[str] | str, timeout: int = 20) -> dict:
     """Фиксированный argv без shell; вывод урезан, timeout убивает дерево.
     Байтовый захват: кодировка консольных утилит непредсказуема (cp866/utf-8),
     разбор в _decode — text=True тут был бы гарантированным мојibake.
@@ -207,21 +283,31 @@ def _run(argv: list[str], timeout: int = 20) -> dict:
             stdin=subprocess.DEVNULL,
             creationflags=CREATE_NO_WINDOW,
             **popen_kwargs,
+            env=base_child_env(),
         )
     except FileNotFoundError:
-        return {"exit_code": 127, "stdout": "", "stderr": f"{argv[0]} не найден"}
+        return {"exit_code": 127, "stdout": "", "stderr": f"{argv if isinstance(argv, str) else argv[0]} не найден"}
     except OSError as error:
-        return {"exit_code": 127, "stdout": "", "stderr": f"{argv[0]}: {error}"}
+        return {"exit_code": 127, "stdout": "", "stderr": f"{argv if isinstance(argv, str) else argv[0]}: {error}"}
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
         hostos.kill_tree(proc.pid)
         try:
             proc.kill()
         except ProcessLookupError:
             pass
-        proc.communicate()
-        return {"exit_code": 124, "stdout": "", "stderr": f"timeout {timeout}s"}
+        tail_out, tail_err = proc.communicate()
+        # communicate(timeout) мог успеть прочитать часть вывода до timeout —
+        # сохраняем её: для долгих winget/sc это единственная диагностика зависания.
+        stdout = (error.output or b"") + (tail_out or b"")
+        stderr = (error.stderr or b"") + (tail_err or b"")
+        return {
+            "exit_code": 124,
+            "stdout": redact_text(_decode(stdout)[:_STDOUT_LIMIT]),
+            "stderr": redact_text((_decode(stderr) + f"\ntimeout {timeout}s")[:_STDERR_LIMIT]),
+            "timeout": True,
+        }
     return {
         "exit_code": proc.returncode,
         "stdout": redact_text(_decode(stdout or b"")[:_STDOUT_LIMIT]),
@@ -249,6 +335,22 @@ def _validate(pattern: re.Pattern, value: str, what: str) -> str:
     if not pattern.fullmatch(value or ""):
         raise ValueError(f"{what}: недопустимое значение {value!r}")
     return value
+
+
+def _validate_host_target(value: str) -> str:
+    """Hostname/IPv4 по regex либо IPv6 через ipaddress (включая zone id после '%').
+    argv всё равно не shell, но whitelist не даёт пронести URL, пробелы и опции."""
+    text = (value or "").strip()
+    if _HOSTNAME_RE.fullmatch(text):
+        return text
+    candidate = text[1:-1] if text.startswith("[") and text.endswith("]") else text
+    address, _, _zone = candidate.partition("%")
+    try:
+        if ipaddress.ip_address(address).version == 6:
+            return candidate
+    except ValueError:
+        pass
+    raise ValueError(f"target: недопустимое значение {value!r}")
 
 
 def _clamp_int(value: int | str | None, lo: int, hi: int, default: int) -> int:
@@ -510,7 +612,7 @@ def _has_reparse_component(path: Path) -> bool:
     """
     try:
         for component in _component_paths(path):
-            if os.path.isjunction(component) or os.path.islink(component):
+            if _is_junction(component) or os.path.islink(component):
                 return True
     except OSError:
         return True
@@ -687,7 +789,7 @@ def _clean_temp_tree(root: Path, days: int, dry: bool) -> dict:
         for dirname in dirnames:
             candidate = current / dirname
             top_level_infra = depth == 0 and dirname.lower().startswith("rdm-")
-            if top_level_infra or os.path.isjunction(candidate) or os.path.islink(candidate):
+            if top_level_infra or _is_junction(candidate) or os.path.islink(candidate):
                 continue
             keep_dirs.append(dirname)
         dirnames[:] = keep_dirs
@@ -703,7 +805,7 @@ def _clean_temp_tree(root: Path, days: int, dry: bool) -> dict:
             path = current / filename
             try:
                 st = path.lstat()
-                if st.st_mtime > cutoff or not path.is_file() or path.is_symlink() or os.path.isjunction(path):
+                if st.st_mtime > cutoff or not path.is_file() or path.is_symlink() or _is_junction(path):
                     continue
                 matched += 1
                 if dry:
@@ -739,6 +841,57 @@ def _clean_temp_tree(root: Path, days: int, dry: bool) -> dict:
     return result
 
 
+# --- tier-3 shell grants -------------------------------------------------------
+
+
+def _shell_enabled() -> bool:
+    return (os.environ.get("HOSTMCP_SHELL_ENABLED") or "").strip() == "1"
+
+
+def _purge_shell_grants() -> None:
+    now = time.monotonic()
+    with _SHELL_GRANTS_LOCK:
+        for grant, expires in list(_SHELL_GRANTS.items()):
+            if expires <= now:
+                del _SHELL_GRANTS[grant]
+
+
+def _shell_grant_valid(grant_id: str) -> bool:
+    _purge_shell_grants()
+    with _SHELL_GRANTS_LOCK:
+        return grant_id in _SHELL_GRANTS
+
+
+def _split_shell_args(args: str) -> list[str]:
+    """Split пользовательской строки аргументов без shell-интерпретации.
+
+    posix=False сохраняет Windows-бэкслеши; кавычки затем снимаются как в
+    procman._argv. Сами значения остаются argv-токенами: `&`, `|` и `;` не
+    создают вторую команду, но всё равно проходят runner redline-policy.
+    """
+    if not (args or "").strip():
+        return []
+    return [token.strip('"') for token in shlex.split(args, posix=False)]
+
+
+def _shell_argv(executable: str, args: str) -> list[str] | str:
+    exe = (executable or "").strip()
+    if not _EXECUTABLE_RE.fullmatch(exe) or chr(0) in exe:
+        raise ValueError("executable: недопустимое значение")
+    argv = [exe, *_split_shell_args(args)]
+    # runner policy никогда не отключается: exec-векторы и download-and-execute
+    # отклоняются даже внутри явно разрешённого tier-3 shell.
+    # Проверяем и токены, и joined-форму: redline-паттерны runner вроде
+    # `curl ... | sh` иначе разваливаются на отдельные argv-токены и не матчатся.
+    _check_args([*argv, " ".join(argv)])
+    project = Path(os.environ.get("HOSTMCP_PROJECT_DIR") or tempfile.gettempdir())
+    cwd = project if project.is_dir() else Path(tempfile.gettempdir())
+    resolved = resolve_child_argv(argv, cwd)
+    if isinstance(resolved, str):
+        _check_cmd_shim(argv)
+    return resolved
+
+
 # --- MCP server ---------------------------------------------------------------
 
 
@@ -754,7 +907,10 @@ def make_server(tier: str) -> MCPServer:
         start_event = {
             "tool": tool,
             "kind": "start",
-            "args": {k: redact_text(str(v)[:200]) for k, v in args.items()},
+            "args": {
+                k: "[REDACTED]" if "grant" in k.lower() or "token" in k.lower() else redact_text(str(v)[:200])
+                for k, v in args.items()
+            },
         }
         started = time.monotonic()
         if mutating and not _audit_event(start_event, run_dir):
@@ -960,9 +1116,9 @@ def make_server(tier: str) -> MCPServer:
 
     @mcp.tool()
     def host_net_test(target: str, count: str = "4") -> str:
-        """Проверка связности: ping + DNS-resolve цели (hostname или IPv4; IPv6-литералы не поддерживаются валидацией)."""
+        """Проверка связности: ping + DNS-resolve цели (hostname, IPv4 или IPv6-литерал)."""
         def go():
-            host = _validate(_HOSTNAME_RE, target or "", "target")
+            host = _validate_host_target(target or "")
             n = _clamp_int(count, 1, 10, 4)
             ping = _run([_system32_exe("ping.exe"), "-n", str(n), host], timeout=5 + n * 5)
             dns = _ps(
@@ -1010,7 +1166,7 @@ def make_server(tier: str) -> MCPServer:
     def _winget(action: str, package_id: str, version: str = "", timeout: int = 600) -> dict:
         pid = _validate(_PACKAGE_ID_RE, package_id or "", "package_id")
         argv = [
-            "winget", action, "--exact", "--id", pid,
+            _winget_exe(), action, "--exact", "--id", pid,
             "--source", "winget",
             "--accept-source-agreements", "--accept-package-agreements",
             "--disable-interactivity",
@@ -1026,7 +1182,7 @@ def make_server(tier: str) -> MCPServer:
             q = _validate(_QUERY_RE, (query or "").strip(), "query")
             return _run(
                 [
-                    "winget", "search", q,
+                    _winget_exe(), "search", q,
                     "--source", "winget",
                     "--accept-source-agreements", "--disable-interactivity",
                 ],
@@ -1086,6 +1242,51 @@ def make_server(tier: str) -> MCPServer:
             return {"service": svc, "results": results}
         return audited("host_service_control", {"name": name, "action": action}, go)
 
+    if _shell_enabled():
+        @mcp.tool()
+        def host_shell_open(ttl_minutes: str = "30") -> str:
+            """Открыть tier-3 session grant для произвольного argv-исполнения на хосте.
+            Доступно только когда оператор явно поставил host_shell_enabled=true в профиле
+            и host_access=admin. TTL максимум 60 минут; restart/kill-switch host-mcp отзывает grants."""
+            def go():
+                minutes = _clamp_int(ttl_minutes, 1, 60, 30)
+                _purge_shell_grants()
+                grant = secrets.token_urlsafe(24)
+                with _SHELL_GRANTS_LOCK:
+                    _SHELL_GRANTS[grant] = time.monotonic() + minutes * 60
+                return {
+                    "grant_id": grant,
+                    "expires_in_seconds": minutes * 60,
+                    "warning": "полный host shell без контейнерной изоляции; runner redline policy продолжает действовать",
+                }
+            return audited("host_shell_open", {"ttl_minutes": ttl_minutes}, go)
+
+        @mcp.tool()
+        def host_shell_exec(grant_id: str, executable: str, args: str = "", timeout_seconds: str = "30") -> str:
+            """Выполнить произвольный executable с argv-аргументами в рамках живого grant.
+            Shell-операторы не интерпретируются (argv-only), но powershell/cmd как executable
+            эквивалентны полному shell — поэтому feature включается только explicit profile flag."""
+            def go():
+                if not _shell_grant_valid((grant_id or "").strip()):
+                    raise ValueError("grant_id: отсутствует или истёк; открой новый host_shell_open")
+                timeout = _clamp_int(timeout_seconds, 1, 600, 30)
+                argv = _shell_argv(executable, args)
+                return _run(argv, timeout=timeout)
+            return audited(
+                "host_shell_exec",
+                {"grant_id": grant_id, "executable": executable, "args": args, "timeout_seconds": timeout_seconds},
+                go,
+            )
+
+        @mcp.tool()
+        def host_shell_close(grant_id: str) -> str:
+            """Досрочно отозвать tier-3 session grant."""
+            def go():
+                with _SHELL_GRANTS_LOCK:
+                    existed = _SHELL_GRANTS.pop((grant_id or "").strip(), None) is not None
+                return {"revoked": existed}
+            return audited("host_shell_close", {"grant_id": grant_id}, go)
+
     return mcp
 
 
@@ -1100,6 +1301,11 @@ def _transport_security(port: int):
 
 
 def main() -> None:
+    # v1 сознательно Windows-only: winget/sc/PowerShell semantics нельзя молча
+    # подменять POSIX-командами. POSIX-сборки используются только в unit-тестах.
+    if sys.platform != "win32":
+        print("host-mcp v1 is Windows-only; refusing to start on this platform", file=sys.stderr)
+        raise SystemExit(2)
     token = (os.environ.get("HOSTMCP_TOKEN") or "").strip()
     if not token:
         print("HOSTMCP_TOKEN is required; refusing to start host-mcp", file=sys.stderr)

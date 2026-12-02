@@ -10,6 +10,7 @@ import sys
 import time
 
 from rdm import hostos
+from rdm.childproc import SAFE_ENV_KEYS, base_child_env
 from rdm.freeze import spawn_entry
 from rdm.ports import COCKPIT_PORT, DEFAULT_GATEWAY_PORT
 from rdm.profiles import HostService, Profile
@@ -27,31 +28,13 @@ _WATCHDOG_MARKER = " watch"
 _GATEWAY_MARKER = " gateway"
 _RUNNER_MARKER = " runner" if getattr(sys, "frozen", False) else "runner-mcp.py"
 _HOSTMCP_MARKER = " hostmcp" if getattr(sys, "frozen", False) else "host-mcp.py"
-_CHILD_ENV_KEYS = (
-    "PATH",
-    "SystemRoot",
-    "SystemDrive",
-    "windir",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "PROGRAMDATA",
-    "ComSpec",
-    "PATHEXT",
-    "NUMBER_OF_PROCESSORS",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "HOME",
-    "JAVA_HOME",
-    "FLUTTER_ROOT",
-)
+# Back-compat alias: внешние вызовы и runtime читают именно это имя.
+_CHILD_ENV_KEYS = SAFE_ENV_KEYS
 
 
 def _base_child_env() -> dict[str, str]:
     """Минимальный env ребёнка: пользовательские API-ключи не наследуются."""
-    return {key: os.environ[key] for key in _CHILD_ENV_KEYS if os.environ.get(key)}
+    return base_child_env()
 
 
 def _is_hostmcp_marker(marker: str) -> bool:
@@ -201,6 +184,27 @@ def stop_host_services(profile_name: str) -> None:
     path.unlink(missing_ok=True)
 
 
+def kill_hostmcp_processes(port: int) -> list[int]:
+    """Остановить только host-mcp backend и его auth-proxy на port/port+1.
+
+    Владелец lifecycle здесь: CLI/service не должны самостоятельно разбирать
+    cmdline и убивать деревья — иначе правила ownership расходятся.
+    """
+    killed: list[int] = []
+    for busy in (port, port + 1):
+        pid = hostos.find_pid_by_port(busy)
+        if pid is None or pid in killed:
+            continue
+        if (
+            hostos.cmdline_matches(pid, "host-mcp.py")
+            or hostos.cmdline_matches(pid, " hostmcp")
+            or hostos.cmdline_matches(pid, "proxy")
+        ):
+            hostos.kill_tree(pid)
+            killed.append(pid)
+    return killed
+
+
 def host_services_dead(profile_name: str) -> bool:
     path = _pids_path(profile_name)
     for pid, recorded, marker in _read_entries(path):
@@ -253,6 +257,8 @@ def restart_host_services(
             env["HOSTMCP_TIER"] = getattr(profile, "host_access", "off")
             env["HOSTMCP_PROJECT_DIR"] = getattr(profile, "project_dir", "")
             env["HOSTMCP_DENY_MOUNTS"] = ":".join(getattr(profile, "deny_mounts", ()))
+            if getattr(profile, "host_shell_enabled", False):
+                env["HOSTMCP_SHELL_ENABLED"] = "1"
             if os.environ.get("HOSTMCP_ALLOW_ELEVATED"):
                 env["HOSTMCP_ALLOW_ELEVATED"] = os.environ["HOSTMCP_ALLOW_ELEVATED"]
         try:
@@ -340,7 +346,9 @@ def start_ui(env_map: dict[str, str], home_dir: pathlib.Path) -> int:
     _free_port(COCKPIT_PORT)
     state_dir = auth.ui_state_dir()
     state_dir.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, **env_map}
+    # UI получает только whitelist ОС + явную конфигурацию .env; случайные
+    # секреты родительского процесса (API-ключи агента) сюда не наследуются.
+    env = {**_base_child_env(), **env_map}
     if not env.get("RDM_UI_PORT"):
         env["RDM_UI_PORT"] = str(COCKPIT_PORT)
     pid = hostos.spawn(
@@ -374,7 +382,9 @@ def start_watchdog(env_map: dict[str, str], home_dir: pathlib.Path) -> int:
     stop_watchdog()
     state_dir = watchdog_pids_path().parent
     state_dir.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, **env_map}
+    # Watchdog рестартует сервисы по .env, но не должен видеть unrelated
+    # секреты родителя: whitelist ОС + явная devbox-конфигурация.
+    env = {**_base_child_env(), **env_map}
     pid = hostos.spawn(
         WATCHDOG_ARGV,
         cwd=home_dir,

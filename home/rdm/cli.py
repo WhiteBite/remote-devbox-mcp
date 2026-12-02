@@ -11,6 +11,7 @@ import pathlib
 import re
 import secrets
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -375,6 +376,22 @@ def apply_use(name: str, with_watchdog: bool = True) -> int:
     # старого остались бы висеть (split-brain). Пин пересчитывается при каждом
     # apply_use от свежего резолва — миграция осознанная, через down && start.
     fresh_runtime = runtime._resolve_fresh(env.as_map())
+    old_runtime = (env.get("RUNTIME_EFFECTIVE") or "").strip().lower()
+    if (
+        fresh_runtime != "unavailable"
+        and old_runtime in ("docker", "podman", "wsl", "host")
+        and old_runtime != fresh_runtime
+    ):
+        # Смена backend'а без остановки старого оставляла split-brain: pin уже
+        # перезаписан, а процессы/контейнеры прежнего backend'а жили вне нового
+        # lifecycle. Останавливаем именно старый backend до смены пина.
+        old_env = dict(env.as_map())
+        old_env["RUNTIME_EFFECTIVE"] = old_runtime
+        old_backend = runtime.backend_for(old_env, COMPOSE_FILE)
+        if old_backend.toolbox_state() != "missing":
+            print(f"runtime migration: останавливаю старый backend {old_runtime} перед переходом на {fresh_runtime}")
+            old_backend.tunnels_stop()
+            old_backend.toolbox_stop()
     if fresh_runtime != "unavailable":
         env.set("RUNTIME_EFFECTIVE", fresh_runtime)
     env.write(ENV_FILE)
@@ -418,6 +435,114 @@ def apply_use(name: str, with_watchdog: bool = True) -> int:
     print(f"профиль {name} ← {path.parent}")
     print(f"профиль {name} применён; тулчейны ставятся при старте toolbox")
     return 0
+
+
+def _active_profile_path(env_map: dict[str, str]) -> tuple[str, pathlib.Path] | tuple[None, None]:
+    name = env_map.get("ACTIVE_PROFILE", "")
+    path = profiles.find(name) if name else None
+    return (name, path) if name and path is not None else (None, None)
+
+
+def _write_profile_host_access(path: pathlib.Path, tier: str) -> None:
+    """Atomic точечное изменение host_access даже для временно невалидного профиля."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"profile unreadable: {path.name}") from error
+    if not isinstance(data, dict):
+        raise ValueError(f"profile unreadable: {path.name}")
+    data["host_access"] = tier
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _kill_hostmcp_processes(port: int) -> list[int]:
+    return procman.kill_hostmcp_processes(port)
+
+
+def _hostmcp_stopped(port: int) -> bool:
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not netprobe.can_connect(port, timeout=0.3) and not netprobe.can_connect(port + 1, timeout=0.3):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@_single_flight
+def _host_access(action: str, tier: str = "", confirm: bool = False) -> int:
+    """Операторский lifecycle host-access без обязательного UI/plugin RPC."""
+    env = envfile.EnvFile.load(ENV_FILE)
+    env_map = env.as_map()
+    name, path = _active_profile_path(env_map)
+    if name is None or path is None:
+        print("ACTIVE_PROFILE не задан или профиль не найден", file=sys.stderr)
+        return 1
+    try:
+        profile = profiles.load(path)
+    except (ValueError, OSError) as error:
+        print(f"profile error: {error}", file=sys.stderr)
+        return 1
+    port = profile.host_mcp_port or ports.DEFAULT_HOSTMCP_PORT
+
+    if action == "status":
+        proxy_alive = netprobe.can_connect(port, timeout=0.5) if profile.host_access != "off" else False
+        backend_alive = netprobe.can_connect(port + 1, timeout=0.5) if profile.host_access != "off" else False
+        print(json.dumps({
+            "profile": name,
+            "tier": profile.host_access,
+            "port": port if profile.host_access != "off" else None,
+            "proxy_alive": proxy_alive,
+            "backend_alive": backend_alive,
+            "alive": proxy_alive and backend_alive,
+        }, ensure_ascii=False))
+        return 0
+
+    if action == "restart":
+        if profile.host_access == "off":
+            print("host-access restart отклонён: host_access=off", file=sys.stderr)
+            return 1
+        killed = _kill_hostmcp_processes(port)
+        print(f"host-access restart: killed {killed or '∅'}; watchdog/use перезапустит tier {profile.host_access}")
+        return 0
+
+    if action == "disable":
+        _write_profile_host_access(path, "off")
+        killed = _kill_hostmcp_processes(port)
+        env.set("HOSTMCP_TOKEN", secrets.token_urlsafe(32))
+        env.write(ENV_FILE)
+        stopped = _hostmcp_stopped(port)
+        print(f"host-access disabled в профиле {name}; killed {killed or '∅'}; verified_stopped={str(stopped).lower()}")
+        if not stopped:
+            print("ВНИМАНИЕ: порт host-mcp ещё отвечает; проверь процессы вручную", file=sys.stderr)
+            return 1
+        return 0
+
+    normalized = (tier or "").strip().lower()
+    if normalized not in ("off", "diag", "admin"):
+        print("host-access enable <off|diag|admin>", file=sys.stderr)
+        return 2
+    if normalized == "admin" and not confirm:
+        print("admin tier требует явного --confirm", file=sys.stderr)
+        return 2
+    previous = profile.host_access
+    if normalized == "off":
+        return _host_access("disable")
+    _write_profile_host_access(path, normalized)
+    rotate = previous != normalized
+    # Перезагружаем профиль после записи: helper получает фактический tier.
+    updated = profiles.load(path)
+    _ensure_hostmcp_token(env, updated, rotate=rotate)
+    env.write(ENV_FILE)
+    print(f"host-access {previous} -> {normalized}; token {'rotated' if rotate else 'kept'}")
+    return apply_use(name)
 
 
 def _status() -> int:
@@ -952,6 +1077,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("full-down")
     watchdog_ctl = sub.add_parser("watchdog")
     watchdog_ctl.add_argument("action", choices=("start", "stop"))
+    host_access = sub.add_parser("host-access")
+    host_access.add_argument("action", choices=("status", "enable", "disable", "restart"))
+    host_access.add_argument("tier", nargs="?", default="")
+    host_access.add_argument("--confirm", action="store_true")
     sub.add_parser("health")
     allow = sub.add_parser("allow")
     allow.add_argument("port", type=int)
@@ -994,6 +1123,8 @@ def main(argv: list[str] | None = None) -> int:
         return _full_down()
     if args.command == "watchdog":
         return _watchdog_control(args.action)
+    if args.command == "host-access":
+        return _host_access(args.action, args.tier, args.confirm)
     if args.command == "health":
         return _health()
     if args.command == "allow":

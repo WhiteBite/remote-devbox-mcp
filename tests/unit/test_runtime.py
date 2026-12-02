@@ -213,6 +213,8 @@ def test_install_bridge_passes_cwd_to_npm(monkeypatch, tmp_path) -> None:
     (backend.bridge_dir / ".git").mkdir(parents=True)
     monkeypatch.setattr(runtime, "_host_bin", lambda name: f"/bin/{name}")
     monkeypatch.setattr(runtime.HostBackend, "_warm_native_cache", lambda self: None)
+    monkeypatch.setattr(runtime.HostBackend, "_repair_bridge_checkout", lambda self: True)
+    monkeypatch.setattr(runtime.HostBackend, "_bridge_provenance_error", lambda self: "")
     calls: list[tuple[list[str], object]] = []
 
     def fake_run(argv, timeout=15, cwd=None):
@@ -231,6 +233,7 @@ def test_install_bridge_passes_cwd_to_npm(monkeypatch, tmp_path) -> None:
 
 def test_bridge_not_installed_without_marker(monkeypatch, tmp_path) -> None:
     """package.json клона — не признак установки: упавший install переустанавливается."""
+    monkeypatch.setattr(runtime.HostBackend, "_bridge_provenance_error", lambda self: "")
     backend = runtime.HostBackend({})
     backend.bridge_dir = tmp_path / "bridge"
     backend.bridge_dir.mkdir(parents=True)

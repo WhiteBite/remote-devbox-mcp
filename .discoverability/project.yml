@@ -21,6 +21,7 @@ use_cases:
   - "work on private code without uploading it anywhere (only tool calls cross the tunnel)"
   - "preview a running dev server to the agent through a second tunnel"
   - "run Windows-native host commands via runner-MCP with argv-only, validated arguments and an audit log"
+  - "opt-in host access: let the agent diagnose and administer the operator PC itself (host_* MCP tools, tiers diag/admin) with a separate token, no arbitrary shell and a tamper-evident audit log"
   - "switch project profiles with one command while the tunnel URL stays the same"
   - "read-only audit sessions where mutations are denied by permission mode"
   - "drive the devbox from a stock MCP client (OpenCode/Codex/Claude) through a stdio adapter"
@@ -63,6 +64,7 @@ differentiators:
   - "per-project profiles with fail-closed mechanics: permission modes (readonly/standard/full), allowed ports, deny-mounts, audit-logged host commands"
   - "toolchains cached between projects in a /opt/tools volume - no image rebuilds"
   - "endpoint manifest with token roles and callable runner tool names, refreshed on every handoff; stdio MCP adapter so stock MCP clients can run mutating tools"
+  - "host-access is off by default and tier-gated: diag is read-only diagnostics, admin adds winget/cleanup/service mutations as fixed validated operations (never a shell), degrades to diag when elevated, kill-switch from CLI or tray"
 
 safety:
   allow_autofix: false          # lets the Action open autofix PRs

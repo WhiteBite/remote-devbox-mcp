@@ -212,8 +212,9 @@ function renderHero(s) {
 }
 
 function renderHostAccess(s) {
-  // данные — из manifest.host_access (пишет render.build_manifest); probe порта
-  // опционален: s.ports.hostmcp появится, когда статус начнёт его опрашивать
+  // данные — из manifest.host_access (пишет render.build_manifest); живость —
+  // из live-probe статуса: s.ports.hostmcp — auth-proxy, s.ports.hostmcp_backend —
+  // сам MCP (port+1); поверхность жива только когда слушают оба
   const ha = (s && s.manifest && s.manifest.host_access) || null;
   const tier = ha && ha.tier ? String(ha.tier) : "off";
   const known = ["off", "diag", "admin"].includes(tier);
@@ -227,7 +228,13 @@ function renderHostAccess(s) {
     return;
   }
   const probe = s && s.ports ? s.ports.hostmcp : undefined;
-  const alive = probe === undefined || probe === null ? "" : probe ? " · alive" : " · down";
+  const backend = s && s.ports ? s.ports.hostmcp_backend : undefined;
+  let alive = "";
+  if (probe !== undefined && probe !== null) {
+    if (!probe) alive = " · down";
+    else if (backend === false) alive = " · backend down";
+    else alive = " · alive";
+  }
   el.hostAccessSub.textContent = (ha.path || "/p/" + ha.port + "/mcp") + alive + " · operator PC, no container isolation";
 }
 

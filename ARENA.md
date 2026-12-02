@@ -193,9 +193,11 @@ HOSTMCP_TOKEN=<HOSTMCP_TOKEN из home/.env>    # Bearer для HOST_MCP_URL (о
 - `host_*` тулы — только для задач машины (сеть/диск/процессы/службы/
   пакеты/очистка). Никогда не используй их как замену generic-shell и не
   делай через них работу с проектом — для проекта есть bridge.
-- Тиры: `diag` = только чтение/диагностика (system_info, disk_usage,
-  processes, services, net_*, file_read); `admin` = diag + мутации
-  (package_install/remove, clean_temp, service_control). Тир и точный
+- Тиры: `diag` = только чтение/диагностика (`host_system_info`,
+  `host_disk_usage`, `host_processes`, `host_services`, `host_net_summary`,
+  `host_net_test`, `host_net_listeners`, `host_file_read`); `admin` = diag +
+  мутации (`host_package_search`, `host_package_install`, `host_package_remove`,
+  `host_clean_temp`, `host_service_control`). Тир и точный
   список тулов — в секции `host_access` манифеста `/p/9000/manifest.json`.
 - Перед `host_package_install` всегда `host_package_search` — ставить по
   точному id пакета, не угадывать.

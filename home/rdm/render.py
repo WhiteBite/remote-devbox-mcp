@@ -129,12 +129,16 @@ HOSTMCP_ADMIN_TOOLS = (
     "host_package_search", "host_package_install", "host_package_remove",
     "host_clean_temp", "host_service_control",
 )
+HOSTMCP_SHELL_TOOLS = ("host_shell_open", "host_shell_exec", "host_shell_close")
 
 
-def hostmcp_tools(tier: str) -> tuple[str, ...]:
+def hostmcp_tools(tier: str, shell_enabled: bool = False) -> tuple[str, ...]:
+    tools = HOSTMCP_DIAG_TOOLS
     if tier == "admin":
-        return HOSTMCP_DIAG_TOOLS + HOSTMCP_ADMIN_TOOLS
-    return HOSTMCP_DIAG_TOOLS
+        tools += HOSTMCP_ADMIN_TOOLS
+        if shell_enabled:
+            tools += HOSTMCP_SHELL_TOOLS
+    return tools
 
 
 def build_manifest(
@@ -247,7 +251,8 @@ def build_manifest(
             "port": hostmcp_port,
             "path": f"/p/{hostmcp_port}/mcp",
             "token": "HOSTMCP_TOKEN",
-            "tools": list(hostmcp_tools(profile.host_access)),
+            "host_shell_enabled": profile.host_shell_enabled,
+            "tools": list(hostmcp_tools(profile.host_access, profile.host_shell_enabled)),
             "warning": "операции выполняются на машине оператора без контейнерной изоляции",
         }
     if profile.exposed_mcps:
@@ -293,7 +298,8 @@ def render_agents_md(
             f"- tier: {tier}; endpoint: /p/{hostmcp_port}/mcp; token: HOSTMCP_TOKEN (Bearer)",
             "- ВНИМАНИЕ: host_* тулы работают с реальным ПК оператора, а не с контейнером проекта.",
             "- diag = только чтение/диагностика; admin = + мутации (пакеты, очистка, службы).",
-            "- tools: " + ", ".join(hostmcp_tools(tier)),
+            ("- host_shell_enabled=true: tier-3 argv-shell активен только через session grant TTL; redline policy не отключается." if profile.host_shell_enabled else "- tier-3 shell выключен (host_shell_enabled не задан)."),
+            "- tools: " + ", ".join(hostmcp_tools(tier, profile.host_shell_enabled)),
             "- Четыре разные поверхности — не путать:",
             "  bridge/toolbox = проект в контейнере (/workspace): read/edit/bash — вся работа с кодом;",
             "  runner = host-команды, объявленные профилем проекта (run_<имя>);",
