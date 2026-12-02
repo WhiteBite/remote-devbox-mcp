@@ -108,10 +108,14 @@ bash проекта без контейнера (degraded-рантайм, не �
    `/p/9000/manifest.json`. Не угадываю — чего нет в списке, того нельзя.
    Тир `diag` (read-only): `host_system_info`, `host_disk_usage`,
    `host_processes`, `host_services`, `host_net_summary`, `host_net_test`,
-   `host_net_listeners`, `host_file_read`. Тир `admin` добавляет мутации:
-   `host_package_search`, `host_package_install`, `host_package_remove`,
-   `host_clean_temp`, `host_service_control`. Канонический список с
-   однострочниками — `arena/TOOLS.md` (секция условных тулов).
+   `host_net_listeners`, `host_file_read`, `host_package_search`. Тир `admin`
+   добавляет мутации: `host_package_install`, `host_package_remove`,
+   `host_clean_temp`, `host_service_control`. Тир 3 `shell`
+   (`host_shell_open`, `host_shell_exec`, `host_shell_close`) — только при
+   явном `host_shell_enabled=true` в профиле: открываю грант через
+   `host_shell_open`, работаю внутри его TTL, не прошу новый грант в лупе.
+   Канонический список с однострочниками — `arena/TOOLS.md` (секция условных
+   тулов).
 2. `host_*` — только для задач машины. Работу с проектом через них не делаю
    никогда: это не generic-shell и не замена bash моста.
 3. Установка пакета: сначала `host_package_search`, ставлю

@@ -56,7 +56,11 @@
       "changes": [
         "profile_detect detects the project stack, ports and project-local git identity for the create form",
         "runner state is off/up/down, so a profile without runner commands no longer raises a down alarm",
-        "overview marks a missing active profile as a warning; agent_prompt recovers after lifecycle actions"
+        "overview marks a missing active profile as a warning; agent_prompt recovers after lifecycle actions",
+        "host-access surface: tiered host-mcp (diag/admin) with backend bearer auth, narrow file-read roots, junction/ADS/hardlink protection, audit hash-chain, separate revocable HOSTMCP_TOKEN rotated on every tier change",
+        "host_access_enable/disable/restart/status commands with durable kill-switch semantics; agent_prompt/handoff_block never reveal tokens, use handoff_reveal/agent_prompt_reveal (secret_access) instead",
+        "tier-3 shell behind explicit host_shell_enabled profile flag: one-time TTL grants, argv-only execution, full audit",
+        "runtime ladder docker/podman/wsl with RUNTIME_EFFECTIVE pinning and migration; host runtime uses a controlled bridge mirror with provenance verification"
       ]
     },
     {

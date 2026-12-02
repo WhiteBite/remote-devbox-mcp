@@ -195,9 +195,13 @@ HOSTMCP_TOKEN=<HOSTMCP_TOKEN из home/.env>    # Bearer для HOST_MCP_URL (о
   делай через них работу с проектом — для проекта есть bridge.
 - Тиры: `diag` = только чтение/диагностика (`host_system_info`,
   `host_disk_usage`, `host_processes`, `host_services`, `host_net_summary`,
-  `host_net_test`, `host_net_listeners`, `host_file_read`); `admin` = diag +
-  мутации (`host_package_search`, `host_package_install`, `host_package_remove`,
-  `host_clean_temp`, `host_service_control`). Тир и точный
+  `host_net_test`, `host_net_listeners`, `host_file_read`,
+  `host_package_search`); `admin` = diag +
+  мутации (`host_package_install`, `host_package_remove`,
+  `host_clean_temp`, `host_service_control`). Тир 3 `shell`
+  (`host_shell_open`, `host_shell_exec`, `host_shell_close`) существует
+  только при явном `host_shell_enabled=true` в профиле оператора — работа
+  через одноразовый TTL-грант, запрошенный `host_shell_open`. Тир и точный
   список тулов — в секции `host_access` манифеста `/p/9000/manifest.json`.
 - Перед `host_package_install` всегда `host_package_search` — ставить по
   точному id пакета, не угадывать.

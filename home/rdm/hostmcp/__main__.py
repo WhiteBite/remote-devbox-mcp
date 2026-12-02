@@ -1158,6 +1158,22 @@ def make_server(tier: str) -> MCPServer:
             return _read_file_secure(path, limit)
         return audited("host_file_read", {"path": path}, go)
 
+    @mcp.tool()
+    def host_package_search(query: str) -> str:
+        """Поиск пакета в официальном source winget (msstore не используется)."""
+        def go():
+            q = _validate(_QUERY_RE, (query or "").strip(), "query")
+            return _run(
+                [
+                    _winget_exe(), "search", q,
+                    "--source", "winget",
+                    "--accept-source-agreements", "--disable-interactivity",
+                ],
+                timeout=60,
+            )
+        return audited("host_package_search", {"query": query}, go)
+
+
     if tier != "admin":
         return mcp
 
@@ -1174,21 +1190,6 @@ def make_server(tier: str) -> MCPServer:
         if version and action == "install":
             argv += ["--version", _validate(_VERSION_RE, version, "version")]
         return _run(argv, timeout=timeout)
-
-    @mcp.tool()
-    def host_package_search(query: str) -> str:
-        """Поиск пакета в официальном source winget (msstore не используется)."""
-        def go():
-            q = _validate(_QUERY_RE, (query or "").strip(), "query")
-            return _run(
-                [
-                    _winget_exe(), "search", q,
-                    "--source", "winget",
-                    "--accept-source-agreements", "--disable-interactivity",
-                ],
-                timeout=60,
-            )
-        return audited("host_package_search", {"query": query}, go)
 
     @mcp.tool()
     def host_package_install(package_id: str, version: str = "") -> str:

@@ -11,6 +11,7 @@
   "runner_port": 8796,
   "host_access": "off",
   "host_mcp_port": 8801,
+  "host_shell_enabled": false,
   "allowed_ports": [],
   "port_ranges": [],
   "port_deny": [],

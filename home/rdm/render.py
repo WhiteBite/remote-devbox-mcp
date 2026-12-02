@@ -124,9 +124,10 @@ def setup_script_b64(profile: Profile, profile_name: str) -> str:
 HOSTMCP_DIAG_TOOLS = (
     "host_system_info", "host_disk_usage", "host_processes", "host_services",
     "host_net_summary", "host_net_test", "host_net_listeners", "host_file_read",
+    "host_package_search",
 )
 HOSTMCP_ADMIN_TOOLS = (
-    "host_package_search", "host_package_install", "host_package_remove",
+    "host_package_install", "host_package_remove",
     "host_clean_temp", "host_service_control",
 )
 HOSTMCP_SHELL_TOOLS = ("host_shell_open", "host_shell_exec", "host_shell_close")

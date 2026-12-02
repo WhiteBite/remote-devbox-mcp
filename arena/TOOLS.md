@@ -37,7 +37,7 @@
 dry-run, запрет ретрай-лупов, kill-switch) — `arena/AGENT_INSTRUCTIONS.md` §1.5,
 они обязательны.
 
-Тир `diag` (read-only, 8 тулов):
+Тир `diag` (read-only, 9 тулов):
 
 | Тул | Назначение |
 |---|---|
@@ -49,17 +49,28 @@ dry-run, запрет ретрай-лупов, kill-switch) — `arena/AGENT_INS
 | `host_net_test` | ping/TCP-проверка цели (target, count) |
 | `host_net_listeners` | слушающие порты хоста |
 | `host_file_read` | чтение файла с хоста из узкого allowlist (drivers\\etc, проект, audit-логи) |
+| `host_package_search` | поиск пакета в официальном source winget (read-only) |
 
-Тир `admin` добавляет (5 тулов; каждый считается shell-equivalent):
+Тир `admin` добавляет (4 тула; каждый считается shell-equivalent):
 
 | Тул | Назначение |
 |---|---|
-| `host_package_search` | поиск пакета в официальном source winget |
 | `host_package_install` | установка пакета winget по точному id; может поднять UAC |
 | `host_package_remove` | удаление пакета winget по точному id |
 | `host_clean_temp` | очистка %TEMP% старше N дней; workflow — всегда сначала dry_run=true |
 | `host_service_control` | start/stop/restart службы; критические службы отклоняются denylist'ом |
 
-Полного shell здесь нет намеренно: каждый тул — фиксированная операция с
-валидированными аргументами. Если поверхность выключена (off или kill-switch),
-тулов нет вовсе — исчезнувший endpoint не обходится (AGENT_INSTRUCTIONS §1.5, §8).
+Тир 3 `shell` (только если оператор явно поставил `host_shell_enabled=true`
+в профиле при `host_access=admin`; 3 тула):
+
+| Тул | Назначение |
+|---|---|
+| `host_shell_open` | открыть session grant на произвольное argv-исполнение; TTL 1–60 минут |
+| `host_shell_exec` | выполнить executable+args по grant_id; полный аудит argv |
+| `host_shell_close` | досрочно отозвать grant |
+
+По умолчанию полного shell нет: каждый тул — фиксированная операция с
+валидированными аргументами, а tier-3 требует явного opt-in оператора и
+живёт только внутри TTL-гранта. Если поверхность выключена (off или
+kill-switch), тулов нет вовсе — исчезнувший endpoint не обходится
+(AGENT_INSTRUCTIONS §1.5, §8).
