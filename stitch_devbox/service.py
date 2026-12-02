@@ -958,7 +958,12 @@ def _active_profile_parts(rdm: Any) -> tuple[dict[str, str], str, Path, Any]:
 
 
 def _write_profile_host_access(path: Path, tier: str) -> None:
-    """Точечно меняет host_access в JSON профиля без потери остальных полей."""
+    """Точечно меняет host_access в JSON профиля без потери остальных полей.
+
+    Уход с admin на diag/off в ТОЙ ЖЕ записи снимает host_shell_enabled: иначе
+    профиль становился невалидным по R46, а profile_put это поле исправлять
+    запрещает — kill-switch ловил оператора на ручное редактирование JSON.
+    """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -969,6 +974,10 @@ def _write_profile_host_access(path: Path, tier: str) -> None:
         if _norm_profile_key(candidate) == "hostaccess":
             del data[candidate]
     data["host_access"] = tier
+    if tier != "admin":
+        for candidate in list(data):
+            if _norm_profile_key(candidate) == "hostshellenabled":
+                del data[candidate]
     # Kill-switch не должен зависеть от валидности остального профиля, поэтому
     # не profiles.write_raw; но сама запись обязана быть atomic: crash посередине
     # write_text раньше оставлял усечённый JSON и ломал последующий use.
@@ -1032,8 +1041,12 @@ def host_access_status() -> dict[str, Any]:
         pid = rdm.hostos.find_pid_by_port(port)
         proxy_alive = bool(pid) or rdm.netprobe.can_connect(port, timeout=0.5)
         backend_alive = rdm.netprobe.can_connect(port + 1, timeout=0.5)
+    effective = rdm.cli.read_hostmcp_effective_status()
+    effective_tier = str(effective.get("tier") or "unknown") if tier != "off" else "off"
     return {
         "tier": tier,
+        "effective_tier": effective_tier,
+        "degraded": bool(effective.get("degraded")) or (bool(effective) and effective_tier != tier),
         "port": port if tier != "off" else None,
         "alive": proxy_alive and backend_alive,
         "proxy_alive": proxy_alive,
@@ -1045,9 +1058,9 @@ def host_access_status() -> dict[str, Any]:
 
 
 def host_access_restart() -> dict[str, Any]:
-    """Перезапуск включённого host-mcp; при host_access=off отказывает fail-closed."""
+    """Синхронный restart включённого host-mcp с readiness verification."""
     rdm = _rdm()
-    _, _, _, profile = _active_profile_parts(rdm)
+    _, name, _, profile = _active_profile_parts(rdm)
     tier = (profile.host_access if profile else "off") or "off"
     if tier == "off":
         return {
@@ -1057,36 +1070,46 @@ def host_access_restart() -> dict[str, Any]:
         }
     port = _hostmcp_port(rdm, profile)
     with _host_access_lock(rdm):
-        killed = _kill_hostmcp_processes(rdm, port)
+        applied = rdm.cli.apply_host_access_fast(name, verify_timeout=15.0)
     return {
-        "accepted": True,
-        "killed": killed,
+        "accepted": bool(applied.get("ok")),
+        "restarted": bool(applied.get("ok")),
         "port": port,
-        "note": "watchdog может перезапустить host-mcp с текущим tier; disable так не обходится",
+        "ready": bool(applied.get("ready")),
+        "error": applied.get("error") or "",
+        "note": "kill→spawn→readiness выполнен синхронно; fire-and-forget restart убран",
     }
 
 
 def host_access_disable() -> dict[str, Any]:
-    """Настоящий kill-switch: профиль off, процессы убиты, порт проверен, токен ротирован."""
+    """Kill-switch: off+kill+rotate и синхронный refresh env/manifest/ingress."""
     rdm = _rdm()
     _, name, path, profile = _active_profile_parts(rdm)
     port = _hostmcp_port(rdm, profile)
     with _host_access_lock(rdm):
         # Сначала durable off: даже если kill/rotation упадёт, watchdog не должен
-        # реанимировать surface. Затем kill, ротация bearer и явная верификация.
+        # реанимировать surface. Затем kill, ротация bearer и единый fast-pipeline:
+        # SELF_AUTHED_PORTS пересчитывается, ingress перезапускается, manifest
+        # перестаёт рекламировать host_access.
         _write_profile_host_access(path, "off")
         killed = _kill_hostmcp_processes(rdm, port)
         token = _ensure_hostmcp_token(rdm, rotate=True)
-        stopped = _hostmcp_stopped(rdm, port)
+        applied = rdm.cli.apply_host_access_fast(name, verify_timeout=3.0)
+        stopped = bool(applied.get("verified_stopped"))
+    ok = stopped and bool(applied.get("ok"))
     return {
+        "accepted": ok,
         "disabled": True,
         "profile": name,
         "killed": killed,
         "port": port,
         "token_rotated": bool(token),
         "verified_stopped": stopped,
-        "warning": "" if stopped else "порт host-mcp всё ещё отвечает; профиль off и токен ротирован, проверь процессы",
-        "note": "host_access=off записан в активный профиль; watchdog не должен восстановить host-mcp",
+        "ingress_refreshed": True,
+        "manifest_refreshed": True,
+        "error": applied.get("error") or "",
+        "warning": "" if ok else "host-mcp всё ещё отвечает или cleanup завершился с ошибкой; профиль off и токен ротирован",
+        "note": "host_access=off записан; watchdog не должен восстановить host-mcp, stray reconcile активен",
     }
 
 
@@ -1096,7 +1119,11 @@ def host_access_kill() -> dict[str, Any]:
 
 
 def host_access_enable(tier: str, confirm: bool = False) -> dict[str, Any]:
-    """Официальный enable-flow: validate tier, записать профиль и применить use."""
+    """Официальный enable-flow: preflight, kill old tier, profile+token, fast apply.
+
+    Docker/toolbox здесь сознательно не provisioning'ится: host-access живёт на
+    hostmcp pair + ingress refresh и обязан работать на машине без Docker.
+    """
     normalized = str(tier or "").strip().lower()
     if normalized not in ("off", "diag", "admin"):
         raise ValueError("tier must be one of: off, diag, admin")
@@ -1105,33 +1132,60 @@ def host_access_enable(tier: str, confirm: bool = False) -> dict[str, Any]:
             "accepted": False,
             "reason": "admin tier requires explicit confirm=true in the request",
         }
+    if normalized == "off":
+        result = host_access_disable()
+        result["tier"] = "off"
+        return result
+    if sys.platform != "win32":
+        return {"accepted": False, "reason": "host-access enable поддерживается только на Windows; профиль не изменён"}
     rdm = _rdm()
-    if _queue is not None and _queue.busy():
-        return {"accepted": False, "reason": "another action is already running"}
     _, name, path, profile = _active_profile_parts(rdm)
     previous_tier = ((profile.host_access if profile else "off") or "off").lower()
+    port = _hostmcp_port(rdm, profile)
     with _host_access_lock(rdm):
+        # preflight тоже внутри lifecycle-lock: иначе чужой процесс мог занять
+        # порт между проверкой и записью профиля.
+        blockers = rdm.cli._hostmcp_preflight(port)
+        if blockers:
+            return {"accepted": False, "reason": "; ".join(blockers), "profile_changed": False}
+        rotate = previous_tier != normalized
+        if rotate:
+            # Старый privilege boundary умирает до записи нового tier: при сбое
+            # apply не остаётся живой backend со старым token/capabilities.
+            # Exact-marker stray scan закрывает смену host_mcp_port/crash-mid-restart,
+            # когда процесс уже не числится в pid-file и не держит текущий порт.
+            rdm.procman.retire_hostmcp_entries(name)
+            _kill_hostmcp_processes(rdm, port)
+            rdm.procman.kill_stray_hostmcp_processes()
         _write_profile_host_access(path, normalized)
-        extra: dict[str, Any] = {}
-        if normalized != "off":
-            # Любая смена tier — смена privilege boundary: bearer ротируется, чтобы
-            # diag-токен не продолжал жить после повышения/понижения полномочий.
-            rotate = previous_tier != normalized
-            token = _ensure_hostmcp_token(rdm, rotate=rotate)
-            extra["token_rotated"] = rotate and bool(token)
-        else:
-            # off через официальный flow тоже гасит текущие процессы немедленно;
-            # queued apply_use затем уберёт hostmcp-порт из env/manifest/ingress.
-            port = _hostmcp_port(rdm, profile)
-            extra = {
-                "killed": _kill_hostmcp_processes(rdm, port),
-                "token_rotated": bool(_ensure_hostmcp_token(rdm, rotate=True)),
-                "verified_stopped": _hostmcp_stopped(rdm, port),
+        # Любая смена tier — смена privilege boundary: bearer ротируется, чтобы
+        # diag-токен не продолжал жить после повышения/понижения полномочий.
+        token = _ensure_hostmcp_token(rdm, rotate=rotate)
+        applied = rdm.cli.apply_host_access_fast(name, verify_timeout=15.0)
+        rollback: dict[str, Any] = {}
+        if not applied.get("ok"):
+            rollback = rdm.cli._rollback_host_access(name, path, previous_tier)
+    ok = bool(applied.get("ok"))
+    result: dict[str, Any] = {
+        "accepted": ok,
+        "enabled": ok,
+        "tier": normalized,
+        "profile": name,
+        "profile_changed": True,
+        "token_rotated": rotate and bool(token),
+        "ready": bool(applied.get("ready")),
+        "report": applied.get("report") or [],
+    }
+    if not ok:
+        result.update(
+            {
+                "error": applied.get("error") or "host-access apply failed",
+                "rollback_tier": previous_tier,
+                "rollback_ok": bool(rollback.get("ok")),
+                "rollback_forced_off": bool(rollback.get("forced_off")),
+                "warning": "enable failed; профиль откачен к предыдущему tier или hostmcp hard-killed с forced off",
             }
-    result = _queue_submit("apply_use", name)
-    result.update({"tier": normalized, "profile": name, **extra})
-    if not result.get("accepted"):
-        result["warning"] = "profile уже изменён, но apply_use не поставлен в очередь"
+        )
     return result
 
 

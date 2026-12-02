@@ -38,6 +38,9 @@ _ACTION_PREFIX = "/api/action/"
 
 def _handoff_payload(reveal: bool) -> dict[str, str]:
     env_map = envfile.EnvFile.load(cli.ENV_FILE).as_map()
+    # тот же helper, что и CLI (`info`/`share`/`start`): без него cockpit-копия
+    # handoff'а не содержит HOST_MCP_URL/HOSTMCP_TOKEN при включённом tier
+    hostmcp_port, hostmcp_tier = cli._hostmcp_access(env_map)
     block = tokens.chat_block(
         env_map,
         netprobe.issued_url(env_map, cli.COMPOSE_FILE),
@@ -46,6 +49,8 @@ def _handoff_payload(reveal: bool) -> dict[str, str]:
         runner_port=cli._runner_port(env_map),
         self_authed_ports=cli._self_authed_ports(env_map),
         gateway_port=cli._gateway_port(env_map),
+        hostmcp_port=hostmcp_port,
+        hostmcp_tier=hostmcp_tier,
     )
     return {"handoff": block}
 
@@ -77,6 +82,25 @@ def _plan_start(body: dict[str, object]) -> tuple[Callable[..., int], tuple[obje
     return control.start, (name, preview)
 
 
+def _host_access(action: str, tier: str = "", confirm: bool = False) -> int:
+    """Lifecycle host-access через тот же CLI entry point, что и операторская
+    команда `python home/devbox.py host-access ...` (lookup в момент вызова —
+    тесты monkeypatch'ят cli._host_access)."""
+    return cli._host_access(action, tier, confirm)
+
+
+def _plan_host_access_enable(body: dict[str, object]) -> tuple[Callable[..., int], tuple[object, ...]]:
+    tier = body.get("tier")
+    if tier not in ("diag", "admin"):
+        raise ValueError("tier must be 'diag' or 'admin'")
+    confirm = body.get("confirm", False)
+    if not isinstance(confirm, bool):
+        raise ValueError("confirm must be a boolean")
+    if tier == "admin" and not confirm:
+        raise ValueError("admin tier requires confirm=true (danger dialog)")
+    return _host_access, ("enable", str(tier), confirm)
+
+
 _ACTION_PLANS: dict[str, Callable[[dict[str, object]], tuple[Callable[..., int], tuple[object, ...]]]] = {
     "use": _plan_use,
     "allow": _plan_allow,
@@ -87,6 +111,9 @@ _ACTION_PLANS: dict[str, Callable[[dict[str, object]], tuple[Callable[..., int],
     "stop-host": lambda body: (control.stop_host, ()),
     "ingress-start": lambda body: (control.ingress, ("start",)),
     "ingress-stop": lambda body: (control.ingress, ("stop",)),
+    "host-access-enable": _plan_host_access_enable,
+    "host-access-restart": lambda body: (_host_access, ("restart",)),
+    "host-access-disable": lambda body: (_host_access, ("disable",)),
 }
 
 

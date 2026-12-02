@@ -215,6 +215,12 @@ function renderHostAccess(s) {
   // данные — из manifest.host_access (пишет render.build_manifest); живость —
   // из live-probe статуса: s.ports.hostmcp — auth-proxy, s.ports.hostmcp_backend —
   // сам MCP (port+1); поверхность жива только когда слушают оба
+  if (el.hostAccessShell) {
+    // tier-3 shell — persistent opt-in в профиле; предупреждающий бейдж
+    // показываем всегда, пока host_shell_enabled=true, независимо от тира
+    const shellOn = Boolean(s && s.host_access && s.host_access.shell_enabled);
+    el.hostAccessShell.hidden = !shellOn;
+  }
   const ha = (s && s.manifest && s.manifest.host_access) || null;
   const tier = ha && ha.tier ? String(ha.tier) : "off";
   const known = ["off", "diag", "admin"].includes(tier);
@@ -560,6 +566,7 @@ function renderDiff(res) {
 function setActionBusy(busy) {
   state.actionBusy = busy;
   for (const b of document.querySelectorAll("[data-action]")) b.disabled = busy;
+  for (const b of document.querySelectorAll("[data-ha]")) b.disabled = busy;
   if (el.btnEditorSave) el.btnEditorSave.disabled = busy;
 }
 
@@ -628,9 +635,9 @@ function actionBody(verb) {
   return {};
 }
 
-async function runAction(verb) {
+async function runAction(verb, overrideBody) {
   if (state.actionBusy) { setActionStatus("busy", "busy — another action is already running"); return; }
-  const body = actionBody(verb);
+  const body = overrideBody !== undefined ? overrideBody : actionBody(verb);
   if (body === null) return;
   const token = await ensureSessionToken();
   if (!token) { setActionStatus("err", "no session token — reload the cockpit"); return; }
@@ -653,6 +660,26 @@ async function runAction(verb) {
     const msg = res.data && res.data.error ? res.data.error : "rejected (" + res.status + ")";
     setActionStatus("err", verb + " · " + msg);
   }
+}
+
+function hostAccessVerb(kind) {
+  return kind === "diag" || kind === "admin" ? "host-access-enable" : "host-access-" + kind;
+}
+
+function runHostAccess(kind) {
+  if (kind === "diag") return runAction("host-access-enable", { tier: "diag", confirm: false });
+  if (kind === "admin") return runAction("host-access-enable", { tier: "admin", confirm: true });
+  return runAction(hostAccessVerb(kind), {});
+}
+
+function openDanger() {
+  el.dangerAck.checked = false;
+  el.dangerConfirm.disabled = true;
+  el.dangerOverlay.classList.add("open");
+}
+
+function closeDanger() {
+  el.dangerOverlay.classList.remove("open");
 }
 
 function setEditorMsg(kind, text) {
@@ -824,6 +851,10 @@ const COMMANDS = [
   { group: "Devbox", label: "Ingress stop", hint: "tunnel", icon: "globe", run: () => runAction("ingress-stop") },
   { group: "Devbox", label: "Stop host services", hint: "host", icon: "terminal", run: () => runAction("stop-host") },
   { group: "Devbox", label: "Down (whole stack)", hint: "destructive", icon: "alert", run: () => runAction("down") },
+  { group: "Host access", label: "Enable diag tier", hint: "read-only", icon: "activity", run: () => runHostAccess("diag") },
+  { group: "Host access", label: "Enable admin tier", hint: "danger dialog", icon: "alert", run: () => openDanger() },
+  { group: "Host access", label: "Restart host-mcp", hint: "lifecycle", icon: "refresh", run: () => runHostAccess("restart") },
+  { group: "Host access", label: "Disable (kill-switch)", hint: "destructive", icon: "alert", run: () => runHostAccess("disable") },
   { group: "Editor", label: "Load profile", hint: "fetch", icon: "refresh", run: () => loadProfile() },
   { group: "Editor", label: "Save profile", hint: "put", icon: "save", run: () => saveProfile() },
   { group: "Log source", label: "Logs: all", icon: "terminal", run: () => setSource("") },
@@ -918,7 +949,8 @@ function cacheDom() {
     profileName: "profile-name", profileSource: "profile-source",
     modeBadge: "mode-badge", toolchainChips: "toolchain-chips",
     ingressUrl: "ingress-url", ingressCopy: "ingress-copy", watchdogState: "watchdog-state",
-    hostAccessBadge: "host-access-badge", hostAccessSub: "host-access-sub",
+    hostAccessBadge: "host-access-badge", hostAccessSub: "host-access-sub", hostAccessShell: "host-access-shell",
+    dangerOverlay: "danger-overlay", dangerAck: "danger-ack", dangerConfirm: "danger-confirm", dangerCancel: "danger-cancel",
     logRiver: "log-river", logMeta: "log-meta", logFilter: "log-filter", logLive: "log-live",
     handoffPre: "handoff-pre", handoffBadge: "handoff-badge", btnReveal: "btn-reveal",
     revealLabel: "reveal-label", btnCopyHandoff: "btn-copy-handoff",
@@ -1048,6 +1080,19 @@ function wireEvents() {
   for (const b of document.querySelectorAll("[data-action]")) {
     b.addEventListener("click", () => runAction(b.dataset.action));
   }
+  for (const b of document.querySelectorAll("[data-ha]")) {
+    b.addEventListener("click", () => {
+      if (b.dataset.ha === "admin") openDanger();
+      else runHostAccess(b.dataset.ha);
+    });
+  }
+  el.dangerAck.addEventListener("change", () => { el.dangerConfirm.disabled = !el.dangerAck.checked; });
+  el.dangerCancel.addEventListener("click", closeDanger);
+  el.dangerOverlay.addEventListener("mousedown", (e) => { if (e.target === el.dangerOverlay) closeDanger(); });
+  el.dangerConfirm.addEventListener("click", () => {
+    closeDanger();
+    runHostAccess("admin");
+  });
   el.btnEditorLoad.addEventListener("click", loadProfile);
   el.btnEditorSave.addEventListener("click", saveProfile);
   el.btnSettingsLoad.addEventListener("click", loadSettings);

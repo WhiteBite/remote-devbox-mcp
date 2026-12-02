@@ -276,7 +276,7 @@ def _await_ingress_url(env_map: dict[str, str], timeout: float = 60.0) -> None:
         time.sleep(1.0)
 
 
-def _write_manifest(profile: profiles.Profile, name: str, env_map: dict[str, str]) -> None:
+def _write_manifest_with_url(profile: profiles.Profile, name: str, env_map: dict[str, str], ingress_url: str) -> None:
     manifest_profile = ports.with_hostmcp_service(ports.with_runner_service(profile))
     LOG_ROOT.mkdir(parents=True, exist_ok=True)
     MANIFEST_PATH.write_text(
@@ -284,7 +284,7 @@ def _write_manifest(profile: profiles.Profile, name: str, env_map: dict[str, str
             render.build_manifest(
                 manifest_profile,
                 name,
-                _issued_url(env_map),
+                ingress_url,
                 manifest_profile.mode,
                 (env_map.get("PUBLIC_URL") or "").strip(),
             ),
@@ -292,6 +292,25 @@ def _write_manifest(profile: profiles.Profile, name: str, env_map: dict[str, str
             indent=2,
         ),
         encoding="utf-8",
+    )
+
+
+def _write_manifest(profile: profiles.Profile, name: str, env_map: dict[str, str]) -> None:
+    _write_manifest_with_url(profile, name, env_map, _issued_url(env_map))
+
+
+def _env_only_ingress_url(env_map: dict[str, str]) -> str:
+    """Ingress URL из уже записанного env без docker/compose log inspection.
+
+    Семантика повторяет netprobe.issued_url: в manual-режиме PUBLIC_URL важнее
+    любого исторического RELAY_URL, иначе fast-path мог записать в manifest
+    мёртвый relay после переключения оператора на named tunnel.
+    """
+    if (env_map.get("INGRESS_MODE") or "").strip().lower() == "manual":
+        return (env_map.get("PUBLIC_URL") or "").strip()
+    return (
+        (env_map.get("RELAY_URL") or "").strip()
+        or (env_map.get("PUBLIC_URL") or "").strip()
     )
 
 
@@ -385,13 +404,25 @@ def apply_use(name: str, with_watchdog: bool = True) -> int:
         # Смена backend'а без остановки старого оставляла split-brain: pin уже
         # перезаписан, а процессы/контейнеры прежнего backend'а жили вне нового
         # lifecycle. Останавливаем именно старый backend до смены пина.
+        # Туннели переживают toolbox (у host/wsl это отдельные процессы), поэтому
+        # tunnels_stop вызывается ВСЕГДА, даже когда toolbox уже missing.
         old_env = dict(env.as_map())
         old_env["RUNTIME_EFFECTIVE"] = old_runtime
         old_backend = runtime.backend_for(old_env, COMPOSE_FILE)
-        if old_backend.toolbox_state() != "missing":
-            print(f"runtime migration: останавливаю старый backend {old_runtime} перед переходом на {fresh_runtime}")
-            old_backend.tunnels_stop()
-            old_backend.toolbox_stop()
+        print(f"runtime migration: останавливаю старый backend {old_runtime} перед переходом на {fresh_runtime}")
+        old_backend.tunnels_stop()
+        old_backend.toolbox_stop()
+        # Best-effort верификация остановки: stop-API ничего не возвращают,
+        # поэтому перепроверяем состояние и громко предупреждаем о сиротах —
+        # pin всё равно перезаписывается, молчать о выживших процессах нельзя.
+        state_after = old_backend.toolbox_state()
+        if state_after != "missing":
+            print(
+                f"ВНИМАНИЕ: runtime migration: старый backend {old_runtime} не остановился "
+                f"(toolbox_state={state_after}); процессы прежнего runtime могли уйти сиротами — "
+                "проверь devbox.py doctor и зачисти вручную",
+                file=sys.stderr,
+            )
     if fresh_runtime != "unavailable":
         env.set("RUNTIME_EFFECTIVE", fresh_runtime)
     env.write(ENV_FILE)
@@ -444,7 +475,13 @@ def _active_profile_path(env_map: dict[str, str]) -> tuple[str, pathlib.Path] | 
 
 
 def _write_profile_host_access(path: pathlib.Path, tier: str) -> None:
-    """Atomic точечное изменение host_access даже для временно невалидного профиля."""
+    """Atomic точечное изменение host_access даже для временно невалидного профиля.
+
+    При переходе с admin на diag/off в ТОЙ ЖЕ атомарной записи снимается
+    host_shell_enabled: R46 (shell требует admin) иначе делал профиль
+    невалидным, а profile_put это поле исправлять отказывается сознательно —
+    оператор попадал в ловушку ручного редактирования JSON после kill-switch.
+    """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -452,6 +489,12 @@ def _write_profile_host_access(path: pathlib.Path, tier: str) -> None:
     if not isinstance(data, dict):
         raise ValueError(f"profile unreadable: {path.name}")
     data["host_access"] = tier
+    if tier != "admin":
+        # Ключи нормализуются загрузчиком (host_shell_enabled/hostShellEnabled/...),
+        # поэтому снимаем все написания, а не только каноническое.
+        for key in list(data):
+            if re.sub(r"[^a-z0-9]", "", str(key).lower()) == "hostshellenabled":
+                del data[key]
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = pathlib.Path(tmp_name)
     try:
@@ -476,6 +519,151 @@ def _hostmcp_stopped(port: int) -> bool:
     return False
 
 
+def _owned_hostmcp_process(pid: int) -> bool:
+    return procman.hostmcp_pair_process(pid)
+
+
+def _port_blocker(port: int) -> str | None:
+    """Описание чужого держателя порта; None — свободен или занят нашей парой."""
+    pid = hostos.find_pid_by_port(port)
+    if pid is None or _owned_hostmcp_process(pid):
+        return None
+    exe = hostos.process_exe(pid) or "unknown-exe"
+    return f"port {port} занят pid={pid} exe={exe}"
+
+
+def _hostmcp_preflight(port: int) -> list[str]:
+    """Fail-fast до записи профиля: оба служебных порта свободны/наши."""
+    return [blocker for blocker in (_port_blocker(port), _port_blocker(port + 1)) if blocker]
+
+
+def _wait_hostmcp_ready(port: int, timeout: float = 15.0) -> tuple[bool, str]:
+    """TCP proxy+backend и 401-without-token форма backend auth middleware."""
+    deadline = time.monotonic() + timeout
+    last = "connect"
+    while time.monotonic() < deadline:
+        proxy_up = netprobe.can_connect(port, timeout=0.4)
+        backend_up = netprobe.can_connect(port + 1, timeout=0.4)
+        if proxy_up and backend_up:
+            if netprobe.bearer_challenge(port + 1, timeout=0.8):
+                return True, ""
+            last = "backend listener есть, но bearer-middleware не вернул JSON 401"
+        else:
+            missing = []
+            if not proxy_up:
+                missing.append(f"proxy :{port}")
+            if not backend_up:
+                missing.append(f"backend :{port + 1}")
+            last = "не слушает " + "+".join(missing)
+        time.sleep(0.25)
+    return False, last
+
+
+def read_hostmcp_effective_status() -> dict[str, object]:
+    """Статус эффективного tier из marker-файла, если он принадлежит живому backend'у.
+
+    Marker выбран как самый простой надёжный канал: MCP status-endpoint потребовал бы
+    отдельного auth-исключения, а файл пишется процессом после elevation-degrade и
+    валидируется по pid+cmdline на читающей стороне.
+    """
+    path = procman.hostmcp_status_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    pid = data.get("pid")
+    if not isinstance(pid, int) or not procman.hostmcp_backend_process(pid):
+        return {}
+    recorded_create = data.get("create_time")
+    if isinstance(recorded_create, int | float) and hostos.create_time(pid) != float(recorded_create):
+        return {}
+    return data
+
+
+def _update_env_for_profile(env: envfile.EnvFile, profile: profiles.Profile, name: str) -> dict[str, str]:
+    """Перерендерить env-поля профиля без toolbox/compose provisioning."""
+    for key, value in render.env_fields(profile, name, env.get("TUNNEL_TOKEN") or "").items():
+        if value is None:
+            env.remove(key)
+        else:
+            env.set(key, value)
+    env.write(ENV_FILE)
+    return env.as_map()
+
+
+def apply_host_access_fast(name: str, *, verify_timeout: float = 15.0) -> dict[str, object]:
+    """Host-access-scoped apply без Docker/toolbox/compose/tunnel provisioning.
+
+    Пайплайн единый для CLI и service: env-поля профиля → hostmcp pair →
+    ingress refresh → manifest → readiness verify. Docker нужен только для
+    контейнерного runtime и сознательно не требуется для host-access lifecycle.
+    """
+    path = profiles.find(name)
+    if path is None:
+        return {"ok": False, "error": f"нет профиля {name}"}
+    try:
+        profile = profiles.load(path)
+    except (ValueError, OSError) as error:
+        return {"ok": False, "error": f"profile error: {error}"}
+    port = profile.host_mcp_port or ports.DEFAULT_HOSTMCP_PORT
+    env = envfile.EnvFile.load(ENV_FILE)
+    hostmcp_token = _ensure_hostmcp_token(env, profile)
+    env_map = _update_env_for_profile(env, profile, name)
+    report = procman.restart_hostmcp(profile, name, HOME_DIR, hostmcp_token)
+    # ingress читает SELF_AUTHED_PORTS только на старте: restart обязателен,
+    # иначе route 8801 оставался self-authed даже после host_access=off.
+    procman.stop_ingress()
+    try:
+        procman.start_ingress(_ingress_env(env_map), HOME_DIR)
+    except OSError as error:
+        return {"ok": False, "error": f"ingress restart failed: {error}", "report": report, "port": port}
+    _write_manifest_with_url(profile, name, env_map, _env_only_ingress_url(env_map))
+    failures = [line for line in report if "FAILED" in line]
+    if profile.host_access == "off":
+        return {"ok": not failures, "error": "; ".join(failures), "report": report, "port": port, "verified_stopped": _hostmcp_stopped(port)}
+    ready, reason = _wait_hostmcp_ready(port, timeout=verify_timeout)
+    if failures:
+        reason = "; ".join([*failures, reason] if reason else failures)
+    return {"ok": ready and not failures, "error": reason, "report": report, "port": port, "ready": ready}
+
+
+def _rollback_host_access(name: str, path: pathlib.Path, previous: str) -> dict[str, object]:
+    """Вернуть profile tier после failed enable; при повторном сбое hard-kill."""
+    try:
+        _write_profile_host_access(path, previous)
+        rollback = apply_host_access_fast(name, verify_timeout=5.0)
+    except (OSError, ValueError) as error:
+        rollback = {"ok": False, "error": str(error)}
+    if not rollback.get("ok"):
+        profile_port = ports.DEFAULT_HOSTMCP_PORT
+        try:
+            profile_port = profiles.load(path).host_mcp_port or profile_port
+        except (OSError, ValueError):
+            pass
+        # Hard-kill без durable off был бы временным: watchdog увидел бы прежний
+        # non-off tier и мёртвые entries и легально пересоздал hostmcp. Поэтому
+        # failed rollback деградирует профиль в off перед принудительной зачисткой.
+        try:
+            _write_profile_host_access(path, "off")
+            rollback["forced_off"] = True
+        except (OSError, ValueError) as error:
+            rollback["forced_off_error"] = str(error)
+        procman.kill_hostmcp_processes(profile_port)
+        procman.kill_stray_hostmcp_processes()
+        rollback["hard_killed"] = True
+        if rollback.get("forced_off"):
+            # forced off без refresh повторял бы исходный kill-switch bug:
+            # self-authed route/manifest могли продолжать рекламировать уже
+            # запрещённую surface. Это best-effort cleanup, не рекурсивный rollback.
+            cleanup = apply_host_access_fast(name, verify_timeout=1.0)
+            rollback["off_cleanup_ok"] = bool(cleanup.get("ok"))
+            if cleanup.get("error"):
+                rollback["off_cleanup_error"] = cleanup["error"]
+    return rollback
+
+
 @_single_flight
 def _host_access(action: str, tier: str = "", confirm: bool = False) -> int:
     """Операторский lifecycle host-access без обязательного UI/plugin RPC."""
@@ -495,9 +683,13 @@ def _host_access(action: str, tier: str = "", confirm: bool = False) -> int:
     if action == "status":
         proxy_alive = netprobe.can_connect(port, timeout=0.5) if profile.host_access != "off" else False
         backend_alive = netprobe.can_connect(port + 1, timeout=0.5) if profile.host_access != "off" else False
+        effective = read_hostmcp_effective_status()
+        effective_tier = str(effective.get("tier") or "unknown")
         print(json.dumps({
             "profile": name,
             "tier": profile.host_access,
+            "effective_tier": effective_tier,
+            "degraded": bool(effective.get("degraded")) or (bool(effective) and effective_tier != profile.host_access),
             "port": port if profile.host_access != "off" else None,
             "proxy_alive": proxy_alive,
             "backend_alive": backend_alive,
@@ -509,8 +701,24 @@ def _host_access(action: str, tier: str = "", confirm: bool = False) -> int:
         if profile.host_access == "off":
             print("host-access restart отклонён: host_access=off", file=sys.stderr)
             return 1
-        killed = _kill_hostmcp_processes(port)
-        print(f"host-access restart: killed {killed or '∅'}; watchdog/use перезапустит tier {profile.host_access}")
+        applied = apply_host_access_fast(name, verify_timeout=15.0)
+        if not applied.get("ok"):
+            print(f"host-access restart failed: {applied.get('error') or 'неизвестная ошибка'}", file=sys.stderr)
+            return 1
+        print(f"host-access restarted и verified на :{port}/{port + 1}; tier {profile.host_access}")
+        return 0
+
+    if action == "rotate-token":
+        if profile.host_access == "off":
+            print("host-access rotate-token отклонён: host_access=off", file=sys.stderr)
+            return 1
+        env.set("HOSTMCP_TOKEN", secrets.token_urlsafe(32))
+        env.write(ENV_FILE)
+        applied = apply_host_access_fast(name, verify_timeout=15.0)
+        if not applied.get("ok"):
+            print(f"host-access rotate-token failed: {applied.get('error') or 'неизвестная ошибка'}", file=sys.stderr)
+            return 1
+        print("HOSTMCP_TOKEN ротирован; hostmcp pair перезапущен и verified; handoff обновлён")
         return 0
 
     if action == "disable":
@@ -518,10 +726,18 @@ def _host_access(action: str, tier: str = "", confirm: bool = False) -> int:
         killed = _kill_hostmcp_processes(port)
         env.set("HOSTMCP_TOKEN", secrets.token_urlsafe(32))
         env.write(ENV_FILE)
-        stopped = _hostmcp_stopped(port)
-        print(f"host-access disabled в профиле {name}; killed {killed or '∅'}; verified_stopped={str(stopped).lower()}")
-        if not stopped:
-            print("ВНИМАНИЕ: порт host-mcp ещё отвечает; проверь процессы вручную", file=sys.stderr)
+        applied = apply_host_access_fast(name, verify_timeout=3.0)
+        stopped = bool(applied.get("verified_stopped"))
+        print(
+            f"host-access disabled в профиле {name}; killed {killed or '∅'}; "
+            f"verified_stopped={str(stopped).lower()}; ingress+manifest refreshed"
+        )
+        if not stopped or not applied.get("ok"):
+            print(
+                "ВНИМАНИЕ: host-mcp ещё отвечает или cleanup завершился с ошибкой; "
+                "профиль off, токен ротирован, ingress/manifest обновлены",
+                file=sys.stderr,
+            )
             return 1
         return 0
 
@@ -535,14 +751,40 @@ def _host_access(action: str, tier: str = "", confirm: bool = False) -> int:
     previous = profile.host_access
     if normalized == "off":
         return _host_access("disable")
-    _write_profile_host_access(path, normalized)
+    if sys.platform != "win32":
+        print("host-access enable поддерживается только на Windows; профиль не изменён", file=sys.stderr)
+        return 2
+    blockers = _hostmcp_preflight(port)
+    if blockers:
+        for blocker in blockers:
+            print(f"host-access preflight: {blocker}", file=sys.stderr)
+        print("освободи порты или задай host_mcp_port в профиле; профиль не изменён", file=sys.stderr)
+        return 1
     rotate = previous != normalized
+    if rotate:
+        # Смена tier — смена privilege boundary. Старый backend сначала умирает:
+        # при сбое последующего apply не остаётся процесса со старым tier/token.
+        # Помимо pid-file/port-owned пары снимаем exact-marker strays: backend
+        # мог остаться от прошлого host_mcp_port или crash-mid-restart.
+        procman.retire_hostmcp_entries(name)
+        _kill_hostmcp_processes(port)
+        procman.kill_stray_hostmcp_processes()
+    _write_profile_host_access(path, normalized)
     # Перезагружаем профиль после записи: helper получает фактический tier.
     updated = profiles.load(path)
     _ensure_hostmcp_token(env, updated, rotate=rotate)
     env.write(ENV_FILE)
-    print(f"host-access {previous} -> {normalized}; token {'rotated' if rotate else 'kept'}")
-    return apply_use(name)
+    applied = apply_host_access_fast(name, verify_timeout=15.0)
+    if not applied.get("ok"):
+        rollback = _rollback_host_access(name, path, previous)
+        print(
+            f"host-access enable failed: {applied.get('error') or 'неизвестная ошибка'}; "
+            f"profile rollback -> {previous} (rollback_ok={str(bool(rollback.get('ok'))).lower()})",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"host-access {previous} -> {normalized}; token {'rotated' if rotate else 'kept'}; readiness verified")
+    return 0
 
 
 def _status() -> int:
@@ -728,46 +970,63 @@ def _token_selfcheck(env_map: dict[str, str]) -> str | None:
 @_single_flight
 def _issue_tokens() -> int:
     env = envfile.EnvFile.load(ENV_FILE)
+    try:
+        previous_env_text = ENV_FILE.read_text(encoding="utf-8-sig")
+    except OSError:
+        previous_env_text = ""
+
+    # HOSTMCP_TOKEN ротируется безусловно: пропуск при host_access=off оставлял
+    # старый bearer вечным, а при ошибке загрузки профиля — рассинхрон .env/proc.
     tokens.rotate_tokens(env)
+    env.set("HOSTMCP_TOKEN", secrets.token_urlsafe(32))
     env.write(ENV_FILE)
-    env_map = env.as_map()
-    if _backend(env_map).toolbox_up(recreate=True) != 0:
-        print("toolbox не поднялся после ротации токенов", file=sys.stderr)
-        return 1
-    active = env_map.get("ACTIVE_PROFILE")
+
+    active = env.get("ACTIVE_PROFILE")
+    profile = None
     if active:
         profile_path = profiles.find(active)
-        if profile_path is not None:
-            try:
-                profile = _with_runner(profiles.load(profile_path), active)
-            except (ValueError, OSError) as error:
-                print(f"profile error: {error}", file=sys.stderr)
-            else:
-                before = env.get("HOSTMCP_TOKEN") or ""
-                hostmcp_token = _ensure_hostmcp_token(
-                    env,
-                    profile,
-                    rotate=getattr(profile, "host_access", "off") != "off",
-                )
-                if hostmcp_token != before:
-                    env.write(ENV_FILE)
-                    env_map = env.as_map()
-                report = procman.restart_host_services(
-                    profile,
-                    active,
-                    HOME_DIR,
-                    env_map.get("MCP_PUBLIC_TOKEN", ""),
-                    hostmcp_token=hostmcp_token,
-                )
-                _print_host_service_report(report)
-                if profile.exposed_mcps:
-                    procman.start_gateway(profile, env_map.get("GATEWAY_TOKEN", ""), HOME_DIR)
-                else:
-                    procman.stop_gateway()
+        if profile_path is None:
+            ENV_FILE.write_text(previous_env_text, encoding="utf-8")
+            print(f"нет профиля {active}; .env откачен, toolbox не тронут", file=sys.stderr)
+            return 1
+        try:
+            profile = _with_runner(profiles.load(profile_path), active)
+        except (ValueError, OSError) as error:
+            ENV_FILE.write_text(previous_env_text, encoding="utf-8")
+            print(f"profile error: {error}; .env откачен, toolbox не тронут", file=sys.stderr)
+            return 1
+
+    env_map = env.as_map()
+    try:
+        toolbox_rc = _backend(env_map).toolbox_up(recreate=True)
+    except Exception as error:  # backend failure не должен прерывать синхронизацию токенов
+        toolbox_rc = 1
+        print(f"toolbox rotation raised {type(error).__name__}: {error}", file=sys.stderr)
+    # Даже при failure toolbox продолжаем синхронный restart host services+ingress:
+    # иначе новые токены оставались бы в .env рядом с процессами на старых bearer.
+    if profile is not None and active:
+        report = procman.restart_host_services(
+            profile,
+            active,
+            HOME_DIR,
+            env_map.get("MCP_PUBLIC_TOKEN", ""),
+            hostmcp_token=env_map.get("HOSTMCP_TOKEN", ""),
+        )
+        _print_host_service_report(report)
+        if profile.exposed_mcps:
+            procman.start_gateway(profile, env_map.get("GATEWAY_TOKEN", ""), HOME_DIR)
+        else:
+            procman.stop_gateway()
     procman.stop_ingress()
     procman.start_ingress(_ingress_env(env_map), HOME_DIR)
     _refresh_manifest_from_env()
     rejected = _token_selfcheck(env_map)
+    if toolbox_rc != 0:
+        print(
+            "toolbox не поднялся после ротации токенов; host services+ingress всё же перезапущены на новых токенах",
+            file=sys.stderr,
+        )
+        return 1
     if rejected is not None:
         print(
             f"issue_tokens: сервисы не приняли новые токены ({rejected}) — повтори или перезапусти стек",
@@ -1078,7 +1337,7 @@ def main(argv: list[str] | None = None) -> int:
     watchdog_ctl = sub.add_parser("watchdog")
     watchdog_ctl.add_argument("action", choices=("start", "stop"))
     host_access = sub.add_parser("host-access")
-    host_access.add_argument("action", choices=("status", "enable", "disable", "restart"))
+    host_access.add_argument("action", choices=("status", "enable", "disable", "restart", "rotate-token"))
     host_access.add_argument("tier", nargs="?", default="")
     host_access.add_argument("--confirm", action="store_true")
     sub.add_parser("health")

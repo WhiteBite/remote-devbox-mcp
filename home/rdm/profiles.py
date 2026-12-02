@@ -463,7 +463,10 @@ def validate(profile: Profile) -> list[str]:
     if exposed_set & NETWORK_EGRESS_SERVERS and exposed_set & SECRET_TOUCHING_SERVERS:
         problems.append("R41: exposed_mcps: egress-серверы и секретные серверы вместе запрещены")
 
-    runner_port = profile.runner_port
+    # Эффективный runner-порт: без runner_commands runner никогда не стартует
+    # (та же логика, что в портовой политике ports.py), поэтому inert runner_port не резервирует
+    # порты и не создаёт ложных коллизий (R45/R42/R35/R14/R15/R20/R36).
+    runner_port = profile.runner_port if profile.runner_commands else None
     if profile.runner_commands and (not runner_port or runner_port < 1 or runner_port > 65535):
         problems.append("R11: $RunnerPort 1-65535")
 

@@ -143,7 +143,14 @@
       <div class="tile-head"><svg aria-hidden="true"><use href="#i-terminal"/></svg><span class="label">host access</span></div>
       <div class="tile-body">
         <span class="tier-badge off" id="host-access-badge">&hellip;</span>
+        <span class="tier-badge shell-optin" id="host-access-shell" hidden title="tier-3 shell: persistent opt-in host_shell_enabled=true в профиле — произвольное argv-исполнение внутри TTL-гранта">shell</span>
         <div class="tile-sub" id="host-access-sub">machine diag/admin surface</div>
+        <div class="host-access-actions">
+          <button class="btn btn-run" data-ha="diag" title="включить read-only диагностику ПК">diag</button>
+          <button class="btn btn-run btn-danger" data-ha="admin" title="включить admin-мутации (winget/службы/очистка) — с подтверждением">admin</button>
+          <button class="btn btn-run" data-ha="restart" title="перезапустить host-mcp процессы">restart</button>
+          <button class="btn btn-run btn-danger" data-ha="disable" title="kill-switch: выключить поверхность, погасить процессы и ротировать токен">disable</button>
+        </div>
       </div>
     </article>
   </section>
@@ -314,6 +321,30 @@
     </div>
   </div>
 </main>
+
+<div class="palette-overlay" id="danger-overlay">
+  <div class="palette danger-sheet" role="dialog" aria-modal="true" aria-labelledby="danger-title">
+    <div class="danger-head">
+      <svg aria-hidden="true"><use href="#i-alert"/></svg>
+      <span id="danger-title">Включение admin-тира host-access</span>
+    </div>
+    <div class="danger-body">
+      <p>Admin-тир даёт внешнему агенту <strong>мутации на этом ПК</strong> без контейнерной изоляции:</p>
+      <ul>
+        <li>установка и удаление программ через winget — инсталляторы выполняют произвольный код на машине;</li>
+        <li>очистка <code>%TEMP%</code> и управление службами Windows (sc.exe).</li>
+      </ul>
+      <p>Часть действий поднимает окно <strong>UAC</strong> — его подтверждаете лично вы, silent-элевации нет и не будет.</p>
+      <p>Каждый вызов пишется в tamper-evident аудит: <code>%LOCALAPPDATA%\rdm-hostmcp\audit.log</code>.</p>
+      <p>Отзыв в любой момент — kill-switch <strong>disable</strong> в этой плитке, в трее или <code>python home/devbox.py host-access disable</code>: гасит процессы и ротирует токен. Включайте admin на время конкретной задачи и возвращайтесь в diag/off после неё.</p>
+      <label class="check danger-check"><input type="checkbox" id="danger-ack"><span>Я понимаю: агент сможет ставить программы и менять службы этого ПК</span></label>
+    </div>
+    <div class="danger-foot">
+      <button class="btn" id="danger-cancel">Отмена</button>
+      <button class="btn btn-run btn-danger" id="danger-confirm" disabled>Включить admin</button>
+    </div>
+  </div>
+</div>
 
 <div class="palette-overlay" id="palette-overlay">
   <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">

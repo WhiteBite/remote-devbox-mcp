@@ -30,6 +30,10 @@ def _wire(monkeypatch, tmp_path, dead=False, ingress_up=True, ps="rdm-toolbox he
     monkeypatch.setattr(docker, "compose", lambda *a, **k: calls["compose"].append(a) or subprocess.CompletedProcess(["docker"], 0, stdout="", stderr=""))
     monkeypatch.setattr(docker, "compose_ps", lambda *a, **k: ps)
     monkeypatch.setattr(watchdog.procman, "restart_host_services", lambda *a, **k: calls["restart"].append(a) or [])
+    calls["retire_hostmcp"] = []
+    calls["stray_hostmcp"] = []
+    monkeypatch.setattr(watchdog.procman, "retire_hostmcp_entries", lambda active: calls["retire_hostmcp"].append(active) or [])
+    monkeypatch.setattr(watchdog.procman, "kill_stray_hostmcp_processes", lambda: calls["stray_hostmcp"].append("scan") or [])
     calls["owned"] = {}
     monkeypatch.setattr(
         watchdog.hostos, "owned", lambda pid, *a, **k: calls["owned"].get(pid, False)
@@ -291,3 +295,61 @@ def test_watchdog_guard_blocks_on_live_foreign_pid(monkeypatch, tmp_path):
     path.write_text("424242|| watch\n", encoding="utf-8")
     watchdog.run(_env(), iterations=1, prober=lambda url, token, timeout=10.0: 200)
     assert calls["compose"] == []
+
+
+def test_watchdog_reconciles_stray_hostmcp_when_profile_off(monkeypatch, tmp_path):
+    calls = _wire(monkeypatch, tmp_path)
+    profile_path = tmp_path / "projects" / "p1.json"
+    data = json.loads(profile_path.read_text(encoding="utf-8"))
+    data["host_access"] = "off"
+    profile_path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(watchdog.procman, "retire_hostmcp_entries", lambda active: calls["retire_hostmcp"].append(active) or [11])
+    monkeypatch.setattr(watchdog.procman, "kill_stray_hostmcp_processes", lambda: calls["stray_hostmcp"].append("scan") or [12])
+
+    watchdog.run(_env(), iterations=1, prober=lambda url, token, timeout=10.0: 200)
+
+    assert calls["retire_hostmcp"] == ["p1"]
+    assert calls["stray_hostmcp"] == ["scan"]
+
+
+def test_watchdog_reconcile_rereads_profile_inside_lock_before_killing(monkeypatch, tmp_path):
+    """Cheap-check мог увидеть off прямо перед enable; kill только по версии внутри lock."""
+    from types import SimpleNamespace
+
+    profile_path = tmp_path / "projects" / "p1.json"
+    monkeypatch.setattr(watchdog.profiles, "find", lambda active: profile_path)
+    monkeypatch.setattr(watchdog.procman, "action_lock_path", lambda: tmp_path / "action.lock")
+    loads = {"count": 0}
+
+    def fake_load(path):
+        loads["count"] += 1
+        return SimpleNamespace(host_access="off" if loads["count"] == 1 else "diag")
+
+    monkeypatch.setattr(watchdog.profiles, "load", fake_load)
+    retired: list[str] = []
+    strays: list[str] = []
+    monkeypatch.setattr(watchdog.procman, "retire_hostmcp_entries", lambda active: retired.append(active) or [])
+    monkeypatch.setattr(watchdog.procman, "kill_stray_hostmcp_processes", lambda: strays.append("scan") or [])
+
+    watchdog._reconcile_host_access_off("p1", tmp_path / "watchdog.log")
+
+    assert loads["count"] == 2
+    assert retired == []
+    assert strays == []
+
+
+def test_watchdog_rereads_profile_inside_restart_lock_and_cannot_resurrect_hostmcp(monkeypatch, tmp_path):
+    calls = _wire(monkeypatch, tmp_path, dead=True)
+    seen_profiles = []
+
+    def fake_restart(profile, *args, **kwargs):
+        seen_profiles.append(profile.host_access)
+        return []
+
+    monkeypatch.setattr(watchdog.procman, "restart_host_services", fake_restart)
+    # Внешний kill-switch перевёл профиль в off уже после stale-check: restart
+    # обязан читать именно эту durable-версию внутри action lock.
+    watchdog.run(_env(), iterations=1, prober=lambda url, token, timeout=10.0: 200)
+
+    assert seen_profiles == ["off"]
+    assert calls["retire_hostmcp"] or calls["stray_hostmcp"]

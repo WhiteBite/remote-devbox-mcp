@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import pathlib
 import shlex
@@ -10,7 +11,7 @@ import sys
 import time
 
 from rdm import hostos
-from rdm.childproc import SAFE_ENV_KEYS, base_child_env
+from rdm.childproc import SAFE_ENV_KEYS, base_child_env, infra_child_env
 from rdm.freeze import spawn_entry
 from rdm.ports import COCKPIT_PORT, DEFAULT_GATEWAY_PORT
 from rdm.profiles import HostService, Profile
@@ -27,7 +28,6 @@ _UI_MARKER = "ui --server"
 _WATCHDOG_MARKER = " watch"
 _GATEWAY_MARKER = " gateway"
 _RUNNER_MARKER = " runner" if getattr(sys, "frozen", False) else "runner-mcp.py"
-_HOSTMCP_MARKER = " hostmcp" if getattr(sys, "frozen", False) else "host-mcp.py"
 # Back-compat alias: внешние вызовы и runtime читают именно это имя.
 _CHILD_ENV_KEYS = SAFE_ENV_KEYS
 
@@ -138,7 +138,7 @@ def _free_port(port: int, extra_markers: tuple[str, ...] = ()) -> None:
         return
     if (
         hostos.cmdline_matches(pid, _RUNNER_MARKER)
-        or hostos.cmdline_matches(pid, _HOSTMCP_MARKER)
+        or hostmcp_backend_process(pid)
         or hostos.cmdline_matches(pid, _PROXY_MARKER)
         or hostos.cmdline_matches(pid, _UI_MARKER)
         or hostos.cmdline_matches(pid, _GATEWAY_MARKER)
@@ -184,6 +184,26 @@ def stop_host_services(profile_name: str) -> None:
     path.unlink(missing_ok=True)
 
 
+def hostmcp_backend_process(pid: int) -> bool:
+    """Принадлежит ли pid backend'у host-mcp (строго source/frozen/module формы).
+
+    Substring `host-mcp.py` по всей командной строке принимал бы чужой
+    `other-host-mcp.py` за наш backend; ownership для preflight/kill/status
+    проверяется только точными launch-формами из hostmcp_cmdline().
+    """
+    return hostmcp_cmdline(hostos.process_cmdline(pid))
+
+
+def hostmcp_pair_process(pid: int) -> bool:
+    """Принадлежит ли pid backend'у host-mcp или его выделенному auth-proxy.
+
+    Auth-proxy матчим по полному launch-маркеру (`proxy --mode ...`), а не по
+    слову proxy: иначе чужой `myproxy.exe`, случайно занявший порт, выглядел бы
+    «своим» и мог быть убит kill-switch/restart путём.
+    """
+    return hostmcp_backend_process(pid) or hostos.cmdline_matches(pid, _PROXY_MARKER)
+
+
 def kill_hostmcp_processes(port: int) -> list[int]:
     """Остановить только host-mcp backend и его auth-proxy на port/port+1.
 
@@ -195,14 +215,174 @@ def kill_hostmcp_processes(port: int) -> list[int]:
         pid = hostos.find_pid_by_port(busy)
         if pid is None or pid in killed:
             continue
-        if (
-            hostos.cmdline_matches(pid, "host-mcp.py")
-            or hostos.cmdline_matches(pid, " hostmcp")
-            or hostos.cmdline_matches(pid, "proxy")
-        ):
+        if hostmcp_pair_process(pid):
             hostos.kill_tree(pid)
             killed.append(pid)
     return killed
+
+
+def hostmcp_cmdline(cmdline: list[str]) -> bool:
+    """Точный маркер host-mcp backend'а, без broad-match по произвольному python.
+
+    Поддерживаем ровно три формы запуска: source-shim `host/host-mcp.py`,
+    frozen `devbox.exe hostmcp` и модульную `-m rdm.hostmcp` (отладочную).
+    """
+    normalized = [part.replace("\\", "/") for part in cmdline]
+    if any(part.endswith("host/host-mcp.py") or part.endswith("rdm/hostmcp/__main__.py") for part in normalized):
+        return True
+    if len(normalized) >= 2 and normalized[1] == "hostmcp":
+        return True
+    return any(part == "-m" and index + 1 < len(normalized) and normalized[index + 1] == "rdm.hostmcp" for index, part in enumerate(normalized))
+
+
+def find_stray_hostmcp_processes() -> list[int]:
+    """Найти backend host-mcp вне зависимости от занятого порта (psutil only)."""
+    found: list[int] = []
+    for pid, cmdline in hostos.iter_cmdlines():
+        if pid != os.getpid() and hostmcp_cmdline(cmdline):
+            found.append(pid)
+    return found
+
+
+def kill_stray_hostmcp_processes() -> list[int]:
+    """Reconcile kill-switch: снять host-mcp, переживший crash посередине disable."""
+    killed: list[int] = []
+    for pid in find_stray_hostmcp_processes():
+        hostos.kill_tree(pid)
+        killed.append(pid)
+    return killed
+
+
+def _hostmcp_entry_indexes(entries: list[tuple[int, float | None, str]]) -> set[int]:
+    """Индексы backend+его auth-proxy в общем pid-файле профиля.
+
+    Proxy следует в файле непосредственно за backend'ом; cmdline у него generic
+    (`proxy --mode target`), поэтому отдельно от runner-proxy его различает
+    только эта упорядоченная пара.
+    """
+    indexes: set[int] = set()
+    for index, (_pid, _recorded, marker) in enumerate(entries):
+        if not _is_hostmcp_marker(marker):
+            continue
+        indexes.add(index)
+        if index + 1 < len(entries) and _PROXY_MARKER in entries[index + 1][2]:
+            indexes.add(index + 1)
+    return indexes
+
+
+def retire_hostmcp_entries(profile_name: str) -> list[int]:
+    """Убить записанную hostmcp-пару и убрать её из pid-файла профиля.
+
+    Без этого watchdog видел мёртвые stale entries и рестартовал весь набор
+    host-services даже после durable host_access=off.
+    """
+    path = _pids_path(profile_name)
+    entries = _read_entries(path)
+    indexes = _hostmcp_entry_indexes(entries)
+    killed: list[int] = []
+    for index in sorted(indexes):
+        pid, recorded, marker = entries[index]
+        if _owned(pid, recorded, marker):
+            hostos.kill_tree(pid)
+            killed.append(pid)
+    kept = [entry for index, entry in enumerate(entries) if index not in indexes]
+    if entries:
+        _write_entries(path, kept)
+    return killed
+
+
+def restart_hostmcp(
+    profile: Profile,
+    profile_name: str,
+    host_dir: pathlib.Path,
+    hostmcp_token: str,
+    proxy_argv: list[str] | None = None,
+) -> list[str]:
+    """Host-access-scoped restart: только backend+auth-proxy host-mcp.
+
+    Не трогает runner/projective host-services и не вызывает docker/toolbox —
+    это fast path для `host-access enable/disable` на машинах без Docker.
+    При host_access=off только зачищает пару и stale pid entries.
+    """
+    from rdm import ports as port_policy
+
+    port = profile.host_mcp_port or port_policy.DEFAULT_HOSTMCP_PORT
+    killed_entries = retire_hostmcp_entries(profile_name)
+    killed_ports = kill_hostmcp_processes(port)
+    if profile.host_access == "off":
+        stray = kill_stray_hostmcp_processes()
+        return [f"hostmcp off: killed entries {killed_entries or '∅'} ports {killed_ports or '∅'} stray {stray or '∅'}"]
+
+    scoped = port_policy.with_hostmcp_service(dataclasses.replace(profile, host_services=()))
+    if not scoped.host_services:
+        return ["hostmcp FAILED: host_access enabled, но service не сгенерирован"]
+    svc = scoped.host_services[-1]
+    try:
+        argv = _service_argv(svc)
+    except OSError as error:
+        return [f"host :{svc.port} FAILED: {error}"]
+    marker = " ".join(argv)
+    for busy_port in (svc.port, svc.port + 1):
+        _free_port(busy_port)
+    log_dir = _pids_path(profile_name).parent
+    log_dir.mkdir(parents=True, exist_ok=True)
+    env = _base_child_env()
+    env["MCP_HTTP_PORT"] = str(svc.port + 1)
+    env["HOSTMCP_TOKEN"] = hostmcp_token
+    env["HOSTMCP_TIER"] = getattr(profile, "host_access", "off")
+    env["HOSTMCP_PROJECT_DIR"] = getattr(profile, "project_dir", "")
+    env["HOSTMCP_DENY_MOUNTS"] = ":".join(getattr(profile, "deny_mounts", ()))
+    if getattr(profile, "host_shell_enabled", False):
+        env["HOSTMCP_SHELL_ENABLED"] = "1"
+    if os.environ.get("HOSTMCP_ALLOW_ELEVATED"):
+        env["HOSTMCP_ALLOW_ELEVATED"] = os.environ["HOSTMCP_ALLOW_ELEVATED"]
+    report: list[str] = []
+    spawned: list[tuple[int, float | None, str, pathlib.Path]] = []
+    entries: list[tuple[int, float | None, str]] = []
+    try:
+        pid = hostos.spawn(
+            argv,
+            cwd=svc.cwd or None,
+            stdout_path=log_dir / f"{profile_name}-svc{svc.port}.out",
+            stderr_path=log_dir / f"{profile_name}-svc{svc.port}.err",
+            env=env,
+        )
+    except OSError as error:
+        return [f"host :{svc.port} FAILED: {error}"]
+    created = hostos.create_time(pid)
+    entries.append((pid, created, marker))
+    spawned.append((pid, created, marker, log_dir / f"{profile_name}-svc{svc.port}.err"))
+    proxy = proxy_argv if proxy_argv is not None else DEFAULT_PROXY_ARGV
+    proxy_env = _base_child_env()
+    proxy_env.update(
+        {
+            "MCP_PUBLIC_TOKEN": hostmcp_token,
+            "PROXY_PORT": str(svc.port),
+            "TARGET_PORT": str(svc.port + 1),
+            "TARGET_HOST": "127.0.0.1",
+        }
+    )
+    if os.environ.get("ACCESS_LOG"):
+        proxy_env["ACCESS_LOG"] = os.environ["ACCESS_LOG"]
+    try:
+        proxy_pid = hostos.spawn(
+            proxy,
+            cwd=host_dir,
+            stdout_path=log_dir / f"{profile_name}-pxy{svc.port}.out",
+            stderr_path=log_dir / f"{profile_name}-pxy{svc.port}.err",
+            env=proxy_env,
+        )
+    except OSError as error:
+        hostos.kill_tree(pid)
+        return [f"host :{svc.port} pid {pid} proxy FAILED: {error}; backend остановлен fail-closed"]
+    proxy_created = hostos.create_time(proxy_pid)
+    entries.append((proxy_pid, proxy_created, " ".join(proxy)))
+    spawned.append((proxy_pid, proxy_created, " ".join(proxy), log_dir / f"{profile_name}-pxy{svc.port}.err"))
+    report.append(f"host :{svc.port} pid {pid} proxy pid {proxy_pid}")
+    existing = _read_entries(_pids_path(profile_name))
+    _write_entries(_pids_path(profile_name), [*existing, *entries])
+    report.extend(_startup_failures(spawned))
+    return report
 
 
 def host_services_dead(profile_name: str) -> bool:
@@ -316,7 +496,10 @@ def start_ingress(env_map: dict[str, str], host_dir: pathlib.Path) -> int:
     _free_port(INGRESS_PORT)
     target_dir = hostos.tempdir() / "rdm-ingress"
     target_dir.mkdir(parents=True, exist_ok=True)
-    env = _base_child_env()
+    # ingress — доверенный infra-ребёнок: в корпоративной сети ему нужен
+    # системный прокси (userinfo прокси не покидает машину), arbitrary-коду
+    # proxy-переменные по-прежнему не отдаём (см. childproc.infra_child_env).
+    env = infra_child_env()
     env.update(env_map)
     if os.environ.get("ACCESS_LOG"):
         env["ACCESS_LOG"] = os.environ["ACCESS_LOG"]
@@ -374,6 +557,11 @@ def action_lock_path() -> pathlib.Path:
     return hostos.tempdir() / "rdm-host" / "action.lock"
 
 
+def hostmcp_status_path() -> pathlib.Path:
+    """Marker эффективного tier, который backend пишет после elevation-политики."""
+    return hostos.tempdir() / "rdm-host" / "hostmcp-status.json"
+
+
 def watchdog_pids_path() -> pathlib.Path:
     return hostos.tempdir() / "rdm-watchdog" / "pids.txt"
 
@@ -383,8 +571,9 @@ def start_watchdog(env_map: dict[str, str], home_dir: pathlib.Path) -> int:
     state_dir = watchdog_pids_path().parent
     state_dir.mkdir(parents=True, exist_ok=True)
     # Watchdog рестартует сервисы по .env, но не должен видеть unrelated
-    # секреты родителя: whitelist ОС + явная devbox-конфигурация.
-    env = {**_base_child_env(), **env_map}
+    # секреты родителя: infra-whitelist (включая прокси для tunnel-health
+    # проб в корпоративной сети) + явная devbox-конфигурация.
+    env = {**infra_child_env(), **env_map}
     pid = hostos.spawn(
         WATCHDOG_ARGV,
         cwd=home_dir,

@@ -170,6 +170,15 @@ def build_status(port: int) -> dict[str, object]:
     runner_port = cli._runner_port(env_map)
     gateway_port = cli._gateway_port(env_map)
     hostmcp_port, _hostmcp_tier = cli._hostmcp_access(env_map)
+    profile = _load_profile(active)
+    host_access: dict[str, object] = {"tier": "off", "shell_enabled": False}
+    if profile is not None:
+        host_access = {
+            "tier": getattr(profile, "host_access", "off") or "off",
+            # tier-3 shell — persistent opt-in в профиле, плитка обязана его
+            # показывать всегда, а не только когда манифест свежий
+            "shell_enabled": bool(getattr(profile, "host_shell_enabled", False)),
+        }
     return {
         "compose_ps": _compose_ps(cli.COMPOSE_FILE),
         "ports": _probe_ports(port, runner_port, gateway_port, hostmcp_port),
@@ -179,6 +188,7 @@ def build_status(port: int) -> dict[str, object]:
         "env": _masked_env(env_map),
         "manifest": read_json(cli.MANIFEST_PATH),
         "profile": {"active": active, "source_dir": str(profile_path.parent) if profile_path else None},
+        "host_access": host_access,
     }
 
 

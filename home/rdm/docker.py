@@ -55,7 +55,24 @@ def _exec(
         stdout, stderr = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill(proc)
-        proc.communicate()
+        try:
+            # Жёсткий дедлайн и на финальный дренаж: внук, унаследовавший
+            # stdout-pipe, держит его открытым вечно, и communicate() без
+            # timeout раньше висел здесь бесконечно (замороженный watchdog).
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # Дедлайн важнее хвоста вывода: закрываем pipe'ы на своей стороне —
+            # зависший читатель внутри communicate не нужен, процесс уже убит.
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
         return subprocess.CompletedProcess(argv, 124, "", "docker timeout")
     return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 

@@ -115,4 +115,6 @@ def test_watchdog_rereads_profile_and_does_not_revive_disabled_hostmcp(monkeypat
         prober=lambda *args: 200,
     )
 
-    assert service_counts == [1, 0]
+    # После перехода в off reconcile удаляет stale hostmcp entries до следующего
+    # restart-цикла: второго вызова restart_host_services быть не должно вовсе.
+    assert service_counts == [1]

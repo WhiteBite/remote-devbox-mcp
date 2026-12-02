@@ -31,8 +31,6 @@ import json
 import os
 import re
 import secrets
-import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,7 +40,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from rdm import hostos
+from rdm import childproc, hostos
 from rdm.childproc import base_child_env
 from rdm.childproc import resolve as resolve_child_argv
 from rdm.redact import redact_text
@@ -72,11 +70,20 @@ _MUTATING_TOOLS = {
     "host_shell_exec",
     "host_shell_close",
 }
-_SHELL_GRANTS: dict[str, float] = {}
+_SHELL_GRANTS: dict[str, dict[str, object]] = {}
 _SHELL_GRANTS_LOCK = threading.Lock()
 _SHELL_TTL_MAX_SECONDS = 3600
 _SHELL_TTL_DEFAULT_SECONDS = 1800
+_SHELL_GRANTS_MAX = 8
 _EXECUTABLE_RE = re.compile(r"^[^\x00-\x1f<>|]{1,260}$")
+# tier-3 — argv-runner для обычных утилит, а не полноценный shell. Интерпретаторы
+# отклоняются basename-политикой: через powershell/cmd/python/certutil и т.п.
+# regex-redline обходится тривиально, поэтому они запрещены как executable всегда.
+_SHELL_INTERPRETER_DENY = (
+    "powershell", "pwsh", "cmd", "bash", "sh", "python", "pythonw", "perl",
+    "wscript", "cscript", "mshta", "rundll32", "regsvr32", "certutil",
+    "bitsadmin", "wsl", "wmic",
+)
 
 
 _CRITICAL_SERVICES = {
@@ -232,12 +239,12 @@ def _system32_exe(name: str) -> str:
 
 
 def _winget_exe() -> str:
-    """Путь winget без доверия первому попавшемуся exe в PATH.
+    """Путь winget строго из канонических WindowsApps locations.
 
-    Пользовательский PATH может начинаться с writable-каталога; для installer
-    surface это trivial hijack. App execution alias живёт в per-user WindowsApps
-    и является поддерживаемой точкой входа; fallback на shutil.which оставлен
-    для машин, где alias отключен политикой.
+    PATH-fallback сознательно убран: пользовательский PATH может начинаться с
+    writable-каталога, где `winget.exe` подменяется trivially, а installer surface
+    эквивалентен выполнению чужого кода. Отсутствие winget — операторская ошибка,
+    а не повод искать исполняемый файл где попало.
     """
     if sys.platform != "win32":
         return "winget"
@@ -249,7 +256,10 @@ def _winget_exe() -> str:
     for candidate in candidates:
         if os.path.exists(candidate):
             return candidate
-    return shutil.which("winget.exe") or shutil.which("winget") or "winget"
+    raise FileNotFoundError(
+        "winget не найден в канонических WindowsApps locations; установи/почини App Installer. "
+        "PATH fallback отключён защитой от binary hijack"
+    )
 
 
 def _powershell_exe() -> str:
@@ -265,12 +275,23 @@ def _powershell_exe() -> str:
     return candidate if os.path.exists(candidate) else "powershell.exe"
 
 
-def _run(argv: list[str] | str, timeout: int = 20) -> dict:
+# Байтовые потолки ХРАНЕНИЯ pipe-дренажа: 4x от символьных лимитов результата,
+# чтобы многобайтовый UTF-8 не обрезался раньше символьного cap. Потолок именно
+# на хранение — pipe дренируется до EOF всегда, иначе ребёнок встал бы на
+# полном pipe (см. childproc.start_capped_readers).
+_STDOUT_CAP_BYTES = _STDOUT_LIMIT * 4
+_STDERR_CAP_BYTES = _STDERR_LIMIT * 4
+
+
+def _run(argv: list[str] | str, timeout: int = 20, *, pid_callback=None, cwd: str | Path | None = None) -> dict:
     """Фиксированный argv без shell; вывод урезан, timeout убивает дерево.
     Байтовый захват: кодировка консольных утилит непредсказуема (cp866/utf-8),
     разбор в _decode — text=True тут был бы гарантированным мојibake.
     subprocess.run(timeout) убивает только прямого ребёнка: внуки инсталлеров
-    winget убегали сиротами — поэтому Popen + kill_tree, как в rdm.docker."""
+    winget убегали сиротами — поэтому Popen + kill_tree, как в rdm.docker.
+    Вывод дренируется потоками с байтовым потолком хранения (OOM-защита), а reap
+    идёт wait-based с жёстким дедлайном: внук, унаследовавший pipe, раньше вешал
+    второй communicate() навсегда и блокировал mutation-lock смежных тулов."""
     popen_kwargs: dict[str, object] = {}
     if sys.platform != "win32":
         # своя process group, чтобы killpg в kill_tree добивал внуков
@@ -281,27 +302,25 @@ def _run(argv: list[str] | str, timeout: int = 20) -> dict:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
+            cwd=str(cwd) if cwd is not None else None,
             creationflags=CREATE_NO_WINDOW,
             **popen_kwargs,
             env=base_child_env(),
         )
+        if pid_callback is not None:
+            pid_callback(proc.pid)
     except FileNotFoundError:
         return {"exit_code": 127, "stdout": "", "stderr": f"{argv if isinstance(argv, str) else argv[0]} не найден"}
     except OSError as error:
         return {"exit_code": 127, "stdout": "", "stderr": f"{argv if isinstance(argv, str) else argv[0]}: {error}"}
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as error:
-        hostos.kill_tree(proc.pid)
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        tail_out, tail_err = proc.communicate()
-        # communicate(timeout) мог успеть прочитать часть вывода до timeout —
-        # сохраняем её: для долгих winget/sc это единственная диагностика зависания.
-        stdout = (error.output or b"") + (tail_out or b"")
-        stderr = (error.stderr or b"") + (tail_err or b"")
+    buffers, readers = childproc.start_capped_readers(proc, _STDOUT_CAP_BYTES, _STDERR_CAP_BYTES)
+    completed = childproc.reap_with_deadline(proc, timeout, hostos.kill_tree)
+    # Хвост вывода забираем с коротким join: pipe может держать внук, поэтому
+    # EOF никому не гарантирован; daemon-потоки докончат дренаж в фоне.
+    childproc.join_readers(readers)
+    stdout = bytes(buffers["stdout"])
+    stderr = bytes(buffers["stderr"])
+    if not completed:
         return {
             "exit_code": 124,
             "stdout": redact_text(_decode(stdout)[:_STDOUT_LIMIT]),
@@ -310,8 +329,8 @@ def _run(argv: list[str] | str, timeout: int = 20) -> dict:
         }
     return {
         "exit_code": proc.returncode,
-        "stdout": redact_text(_decode(stdout or b"")[:_STDOUT_LIMIT]),
-        "stderr": redact_text(_decode(stderr or b"")[:_STDERR_LIMIT]),
+        "stdout": redact_text(_decode(stdout)[:_STDOUT_LIMIT]),
+        "stderr": redact_text(_decode(stderr)[:_STDERR_LIMIT]),
     }
 
 
@@ -526,6 +545,42 @@ def _effective_tier(requested: str) -> str:
     return tier
 
 
+def _write_effective_status(requested: str, effective: str, port: int) -> None:
+    """Marker фактического tier после elevation-degrade для CLI/doctor/status.
+
+    Отдельный unauthenticated endpoint сознательно не делаем: даже read-only
+    status расширял бы attack surface. Файл локален, не содержит секретов и
+    валидируется читателем по живому pid+cmdline.
+    """
+    try:
+        from rdm import procman
+
+        path = procman.hostmcp_status_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "create_time": hostos.create_time(os.getpid()),
+            "requested_tier": requested,
+            "tier": effective,
+            "degraded": effective != requested,
+            "port": port,
+            "ts": time.time(),
+        }
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".hostmcp-status.", suffix=".tmp")
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+                handle.write("\n")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        # Статусный marker best-effort: отказ записи не должен мешать запуску
+        # защищённой поверхности; doctor покажет отсутствие effective tier.
+        pass
+
+
 def _audit_root() -> Path:
     """Аудит host-mcp вне %TEMP%: TEMP не является durable и чистится host_clean_temp."""
     base = os.environ.get("LOCALAPPDATA")
@@ -651,6 +706,9 @@ def _allowed_file_roots() -> tuple[Path, ...]:
         (Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "drivers" / "etc").resolve(),
         temp / "rdm-hostmcp",
         temp / "rdm-runner",
+        # Реальный audit host-mcp живёт в %LOCALAPPDATA%\\rdm-hostmcp (TEMP —
+        # только legacy/runner). Без этого root обещанный tool не читал свой аудит.
+        _audit_root().resolve(),
     ]
     project = (os.environ.get("HOSTMCP_PROJECT_DIR") or "").strip()
     if project:
@@ -660,7 +718,7 @@ def _allowed_file_roots() -> tuple[Path, ...]:
 
 def _file_read_allowed(resolved: Path) -> bool:
     temp = Path(tempfile.gettempdir()).resolve()
-    audit_roots = (temp / "rdm-hostmcp", temp / "rdm-runner")
+    audit_roots = (temp / "rdm-hostmcp", temp / "rdm-runner", _audit_root().resolve())
     if any(_inside(resolved, root) for root in audit_roots):
         # Инфраструктурные audit-артефакты read-only; произвольные файлы в этих
         # каталогах не считаются разрешёнными только из-за расположения.
@@ -691,7 +749,7 @@ def _read_file_secure(raw_path: str, limit: int) -> dict:
     if not _file_read_allowed(resolved):
         raise ValueError(
             "path: вне разрешённых корней (Windows drivers/etc, HOSTMCP_PROJECT_DIR, "
-            "rdm audit logs в TEMP)"
+            "rdm audit logs в TEMP/LOCALAPPDATA)"
         )
 
     try:
@@ -848,44 +906,94 @@ def _shell_enabled() -> bool:
     return (os.environ.get("HOSTMCP_SHELL_ENABLED") or "").strip() == "1"
 
 
-def _purge_shell_grants() -> None:
+def _kill_grant_process(record: dict[str, object]) -> int | None:
+    """Убить активное дерево grant'а по сохранённому pid; возвращает pid или None."""
+    pid = record.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        hostos.kill_tree(pid)
+        return pid
+    return None
+
+
+def _purge_shell_grants() -> list[int]:
+    """Удалить истёкшие grants и добить их ещё живые process trees."""
     now = time.monotonic()
+    expired: list[dict[str, object]] = []
     with _SHELL_GRANTS_LOCK:
-        for grant, expires in list(_SHELL_GRANTS.items()):
-            if expires <= now:
+        for grant, record in list(_SHELL_GRANTS.items()):
+            if float(record.get("expires", 0.0)) <= now:
+                expired.append(record)
                 del _SHELL_GRANTS[grant]
+    killed: list[int] = []
+    for record in expired:
+        pid = _kill_grant_process(record)
+        if pid is not None:
+            killed.append(pid)
+    return killed
+
+
+def _shell_grant_record(grant_id: str) -> dict[str, object] | None:
+    _purge_shell_grants()
+    with _SHELL_GRANTS_LOCK:
+        return _SHELL_GRANTS.get(grant_id)
 
 
 def _shell_grant_valid(grant_id: str) -> bool:
-    _purge_shell_grants()
-    with _SHELL_GRANTS_LOCK:
-        return grant_id in _SHELL_GRANTS
+    return _shell_grant_record(grant_id) is not None
 
 
 def _split_shell_args(args: str) -> list[str]:
     """Split пользовательской строки аргументов без shell-интерпретации.
 
-    posix=False сохраняет Windows-бэкслеши; кавычки затем снимаются как в
-    procman._argv. Сами значения остаются argv-токенами: `&`, `|` и `;` не
-    создают вторую команду, но всё равно проходят runner redline-policy.
+    CommandLineToArgvW-совместимый разбор (childproc.split_argv_win): shlex
+    ломал форму `--opt="a b"`, а strip('"') срезал кавычки, являющиеся частью
+    значения. Сами значения остаются argv-токенами: `&`, `|` и `;` не создают
+    вторую команду, но всё равно проходят runner redline-policy.
     """
     if not (args or "").strip():
         return []
-    return [token.strip('"') for token in shlex.split(args, posix=False)]
+    return childproc.split_argv_win(args)
+
+
+def _shell_cwd() -> Path:
+    """cwd tier-3 команд: проект, если он живой каталог, иначе TEMP."""
+    project = Path(os.environ.get("HOSTMCP_PROJECT_DIR") or tempfile.gettempdir())
+    return project if project.is_dir() else Path(tempfile.gettempdir())
+
+
+def _interpreter_basename(executable: str) -> str:
+    base = os.path.basename(executable.replace("\\", "/")).lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def _denied_interpreter(executable: str) -> bool:
+    base = _interpreter_basename(executable)
+    for denied in _SHELL_INTERPRETER_DENY:
+        # powershell*/cmd*/python*/certutil* ловят и versioned binary names
+        # (python3.12.exe, certutil64.exe), а точные sh/bash/wsl остаются exact.
+        if denied in {"powershell", "cmd", "python", "pythonw", "certutil"}:
+            if base.startswith(denied):
+                return True
+        elif base == denied:
+            return True
+    return False
 
 
 def _shell_argv(executable: str, args: str) -> list[str] | str:
     exe = (executable or "").strip()
     if not _EXECUTABLE_RE.fullmatch(exe) or chr(0) in exe:
         raise ValueError("executable: недопустимое значение")
+    if _denied_interpreter(exe):
+        raise ValueError(
+            "executable: интерпретаторы и lolbin'ы запрещены в tier-3 "
+            "(powershell/cmd/python/certutil/rundll32/...); запусти конкретную utility argv-ом"
+        )
     argv = [exe, *_split_shell_args(args)]
-    # runner policy никогда не отключается: exec-векторы и download-and-execute
-    # отклоняются даже внутри явно разрешённого tier-3 shell.
-    # Проверяем и токены, и joined-форму: redline-паттерны runner вроде
-    # `curl ... | sh` иначе разваливаются на отдельные argv-токены и не матчатся.
+    # runner redline остаётся defense-in-depth поверх interpreter denylist:
+    # exec-векторы и download-and-execute отклоняются даже внутри явно
+    # разрешённого tier-3 shell. Проверяем и токены, и joined-форму.
     _check_args([*argv, " ".join(argv)])
-    project = Path(os.environ.get("HOSTMCP_PROJECT_DIR") or tempfile.gettempdir())
-    cwd = project if project.is_dir() else Path(tempfile.gettempdir())
+    cwd = _shell_cwd()
     resolved = resolve_child_argv(argv, cwd)
     if isinstance(resolved, str):
         _check_cmd_shim(argv)
@@ -920,9 +1028,10 @@ def make_server(tier: str) -> MCPServer:
 
         exit_kind = "ok"
         try:
-            if mutating:
-                # Только одна host-мутация за раз: сериализация снижает шанс
-                # гонок winget/sc/clean между параллельными MCP-вызовами.
+            if mutating and tool != "host_shell_exec":
+                # Только одна системная host-мутация за раз: сериализация снижает
+                # шанс гонок winget/sc/clean. shell_exec специально не держит
+                # глобальный lock на весь timeout — у него per-grant lock/pid.
                 with _MUTATION_LOCK:
                     result = fn()
             else:
@@ -936,10 +1045,18 @@ def make_server(tier: str) -> MCPServer:
         if exit_kind == "ok" and isinstance(result, dict) and result.get("error"):
             exit_kind = "error"
         duration_ms = int((time.monotonic() - started) * 1000)
-        _audit_event(
+        completion_written = _audit_event(
             {"tool": tool, "kind": "completion", "exit_kind": exit_kind, "duration_ms": duration_ms},
             run_dir,
         )
+        # Mutating tool уже мог изменить машину; потеря completion-записи —
+        # часть результата, а не молчаливый audit gap. Само действие не откатываем.
+        if mutating and not completion_written:
+            if isinstance(result, dict):
+                result = dict(result)
+                result["audit_completion_error"] = "completion audit write failed"
+            else:
+                result = {"result": result, "audit_completion_error": "completion audit write failed"}
         return _json_result(result)
 
     # --- tier diag: read-only -------------------------------------------
@@ -1151,8 +1268,8 @@ def make_server(tier: str) -> MCPServer:
     def host_file_read(path: str, max_bytes: str = "32768") -> str:
         """Чтение текстового файла с хоста. Разрешены только: Windows\\System32\\drivers\\etc,
         активный проект из env HOSTMCP_PROJECT_DIR (с deny-правилами) и audit.log/audit.chain
-        в %TEMP%\\rdm-hostmcp / %TEMP%\\rdm-runner. Секретные зоны, ADS, symlink/junction
-        и hardlink count > 1 отклоняются всегда, включая разрешённые корни."""
+        в %LOCALAPPDATA%\\rdm-hostmcp, %TEMP%\\rdm-hostmcp / %TEMP%\\rdm-runner.
+        Секретные зоны, ADS, symlink/junction и hardlink count > 1 отклоняются всегда."""
         def go():
             limit = _clamp_int(max_bytes, 256, 262144, 32768)
             return _read_file_secure(path, limit)
@@ -1246,33 +1363,89 @@ def make_server(tier: str) -> MCPServer:
     if _shell_enabled():
         @mcp.tool()
         def host_shell_open(ttl_minutes: str = "30") -> str:
-            """Открыть tier-3 session grant для произвольного argv-исполнения на хосте.
+            """Открыть tier-3 session grant для argv-исполнения утилит на хосте.
             Доступно только когда оператор явно поставил host_shell_enabled=true в профиле
-            и host_access=admin. TTL максимум 60 минут; restart/kill-switch host-mcp отзывает grants."""
+            и host_access=admin. TTL максимум 60 минут; restart/kill-switch host-mcp отзывает grants.
+            Это НЕ полный shell: интерпретаторы/lolbin'ы (powershell, cmd, python, certutil,
+            rundll32 и т.п.) отклоняются, shell-операторы не исполняются; runner redline —
+            дополнительный defense-in-depth. Одновременно живёт не больше 8 grants."""
             def go():
                 minutes = _clamp_int(ttl_minutes, 1, 60, 30)
                 _purge_shell_grants()
+                evicted = 0
+                killed: list[int] = []
                 grant = secrets.token_urlsafe(24)
                 with _SHELL_GRANTS_LOCK:
-                    _SHELL_GRANTS[grant] = time.monotonic() + minutes * 60
+                    while len(_SHELL_GRANTS) >= _SHELL_GRANTS_MAX:
+                        # dict preservation order здесь является порядком open:
+                        # вытесняется именно самый старый активный grant, а не
+                        # произвольный/самый короткий по оставшемуся TTL.
+                        oldest, record = next(iter(_SHELL_GRANTS.items()))
+                        del _SHELL_GRANTS[oldest]
+                        evicted += 1
+                        pid = record.get("pid")
+                        if isinstance(pid, int) and pid > 0:
+                            killed.append(pid)
+                    _SHELL_GRANTS[grant] = {
+                        "expires": time.monotonic() + minutes * 60,
+                        "pid": None,
+                        "lock": threading.Lock(),
+                    }
+                # kill вне grants-lock: завершение дерева может занять время, а умирающий
+                # процесс не должен блокировать остальные grant operations.
+                for pid in killed:
+                    hostos.kill_tree(pid)
                 return {
                     "grant_id": grant,
                     "expires_in_seconds": minutes * 60,
-                    "warning": "полный host shell без контейнерной изоляции; runner redline policy продолжает действовать",
+                    "evicted_oldest": evicted,
+                    "warning": (
+                        "argv tool runner без контейнерной изоляции; shell-интерпретаторы и lolbin'ы "
+                        "запрещены denylist'ом, runner redline остаётся defense-in-depth"
+                    ),
                 }
             return audited("host_shell_open", {"ttl_minutes": ttl_minutes}, go)
 
         @mcp.tool()
         def host_shell_exec(grant_id: str, executable: str, args: str = "", timeout_seconds: str = "30") -> str:
-            """Выполнить произвольный executable с argv-аргументами в рамках живого grant.
-            Shell-операторы не интерпретируются (argv-only), но powershell/cmd как executable
-            эквивалентны полному shell — поэтому feature включается только explicit profile flag."""
+            """Выполнить executable с argv-аргументами в рамках живого grant.
+            Shell-операторы не интерпретируются (argv-only), а powershell/cmd/python и прочие
+            интерпретаторы/lolbin'ы отклоняются denylist'ом: tier-3 является runner'ом утилит,
+            а не полноценным shell. Долгий exec не держит глобальный mutation-lock."""
             def go():
-                if not _shell_grant_valid((grant_id or "").strip()):
+                grant = (grant_id or "").strip()
+                record = _shell_grant_record(grant)
+                if record is None:
                     raise ValueError("grant_id: отсутствует или истёк; открой новый host_shell_open")
                 timeout = _clamp_int(timeout_seconds, 1, 600, 30)
                 argv = _shell_argv(executable, args)
-                return _run(argv, timeout=timeout)
+                grant_lock = record.get("lock")
+                if not (hasattr(grant_lock, "acquire") and hasattr(grant_lock, "release")):
+                    raise ValueError("grant_id: повреждённое состояние grant")
+
+                def remember_pid(pid: int) -> None:
+                    with _SHELL_GRANTS_LOCK:
+                        current = _SHELL_GRANTS.get(grant)
+                        if current is record:
+                            current["pid"] = pid
+                            return
+                    # close/expiry могли отозвать grant в крошечном окне между
+                    # Popen и pid_callback: такой ребёнок не имеет права уйти сиротой.
+                    hostos.kill_tree(pid)
+
+                # Одна команда на grant; разные grants могут идти параллельно,
+                # не блокируя winget/sc/clean глобальным mutation-lock.
+                # cwd пробрасывается в сам процесс: раньше argv резолвился от
+                # проекта, а ребёнок стартовал в cwd hostmcp — команды с
+                # относительными путями работали не там.
+                with grant_lock:
+                    try:
+                        return _run(argv, timeout=timeout, pid_callback=remember_pid, cwd=_shell_cwd())
+                    finally:
+                        with _SHELL_GRANTS_LOCK:
+                            current = _SHELL_GRANTS.get(grant)
+                            if current is record:
+                                current["pid"] = None
             return audited(
                 "host_shell_exec",
                 {"grant_id": grant_id, "executable": executable, "args": args, "timeout_seconds": timeout_seconds},
@@ -1281,11 +1454,13 @@ def make_server(tier: str) -> MCPServer:
 
         @mcp.tool()
         def host_shell_close(grant_id: str) -> str:
-            """Досрочно отозвать tier-3 session grant."""
+            """Досрочно отозвать tier-3 session grant и убить его активное process tree."""
             def go():
+                record = None
                 with _SHELL_GRANTS_LOCK:
-                    existed = _SHELL_GRANTS.pop((grant_id or "").strip(), None) is not None
-                return {"revoked": existed}
+                    record = _SHELL_GRANTS.pop((grant_id or "").strip(), None)
+                killed_pid = _kill_grant_process(record) if record is not None else None
+                return {"revoked": record is not None, "killed_pid": killed_pid}
             return audited("host_shell_close", {"grant_id": grant_id}, go)
 
     return mcp
@@ -1311,8 +1486,10 @@ def main() -> None:
     if not token:
         print("HOSTMCP_TOKEN is required; refusing to start host-mcp", file=sys.stderr)
         raise SystemExit(2)
-    tier = _effective_tier(os.environ.get("HOSTMCP_TIER") or "diag")
+    requested_tier = (os.environ.get("HOSTMCP_TIER") or "diag").strip().lower()
+    tier = _effective_tier(requested_tier)
     port = int(os.environ.get("MCP_HTTP_PORT", "8802"))
+    _write_effective_status(requested_tier, tier, port)
     mcp = make_server(tier)
 
     # Не mcp.run: нужно обернуть Starlette app bearer-мидлварью до uvicorn.

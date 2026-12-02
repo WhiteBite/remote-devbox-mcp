@@ -174,15 +174,24 @@ def test_run_timeout_kills_process_tree(monkeypatch):
     killed: list[int] = []
 
     class FakeProc:
+        """wait-based интерфейс reap_with_deadline: первый wait висит до timeout,
+        после kill_tree ребёнок умирает; pipe'ы пустые, но дренируемые."""
         pid = 4242
         returncode = None
         calls = 0
 
-        def communicate(self, timeout=None):
+        def __init__(self):
+            import io
+
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
             self.calls += 1
             if self.calls == 1:
                 raise sp.TimeoutExpired(cmd=["x"], timeout=timeout)
-            return (b"", b"")
+            self.returncode = -9
+            return self.returncode
 
         def kill(self):
             pass

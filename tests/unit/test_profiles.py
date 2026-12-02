@@ -456,10 +456,16 @@ def test_hostmcp_pair_collision_matrix(tmp_path):
     # cockpit
     problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=COCKPIT_PORT - 1, **base))
     assert any("R45" in p for p in problems)
-    # runner-пара
-    runner = dict(runner_commands=(), runner_port=9000)
-    problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=9001, **{**base, **runner}))
+    # runner-пара резервируется только при живых runner_commands: без них
+    # runner не стартует и inert runner_port коллизий не создаёт
+    from rdm.profiles import RunnerCommand
+
+    active = dict(runner_commands=(RunnerCommand(name="x", cmd=("echo",)),), runner_port=9000)
+    problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=9001, **{**base, **active}))
     assert any("R45" in p for p in problems)
+    inert = dict(runner_commands=(), runner_port=9000)
+    problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=9001, **{**base, **inert}))
+    assert not any("R45" in p for p in problems)
     # gateway-пара при exposed_mcps
     exposed = dict(exposed_mcps=(ExposedMcp(name="web"),))
     problems = _hostmcp_errors(_valid(tmp_path, host_mcp_port=DEFAULT_GATEWAY_PORT, **{**base, **exposed}))

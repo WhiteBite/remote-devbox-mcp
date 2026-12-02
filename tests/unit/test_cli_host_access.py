@@ -32,6 +32,7 @@ def test_apply_use_generates_separate_hostmcp_token_and_prints_failures(
     monkeypatch.setattr(cli, "ENV_FILE", env_path)
     monkeypatch.setattr(cli, "OVERRIDE_FILE", tmp_path / "override.yml")
     monkeypatch.setattr(cli.profiles, "validate", lambda profile: [])
+    monkeypatch.setattr(cli.runtime, "_resolve_fresh", lambda env_map: "docker")
 
     class FakeBackend:
         def toolbox_up(self, recreate: bool = False) -> int:

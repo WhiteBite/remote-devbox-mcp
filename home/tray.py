@@ -140,11 +140,36 @@ def _host_access_kill(icon) -> None:
 
     def work() -> None:
         result = _devbox("host-access", "disable", timeout=120)
+        detail = ""
+        for line in result.stdout.strip().splitlines():
+            # пример: host-access disabled в профиле X; killed 1234; verified_stopped=true
+            if "host-access disabled" in line:
+                detail = line.split(";", 1)[-1].strip() or line
         if result.returncode == 0:
-            _notify(icon, "host-access выключен (kill-switch)")
+            suffix = f" — {detail}" if detail else ""
+            _notify(icon, f"host-access выключен (kill-switch){suffix}"[:200])
         else:
             line = (result.stderr.strip().splitlines() or result.stdout.strip().splitlines() or ["без вывода"])[-1]
-            _notify(icon, f"host-access disable: {line[:150]}")
+            _notify(icon, f"host-access disable НЕ удался: {line[:150]}")
+
+    _background(icon, work)
+
+
+def _host_access_enable_diag(icon) -> None:
+    """Включение diag-тира из трея: тот же CLI, что и cockpit/оператор."""
+
+    def work() -> None:
+        _notify(icon, "включаю host-access diag…")
+        result = _devbox("host-access", "enable", "diag", timeout=600)
+        if result.returncode == 0:
+            line = next(
+                (ln for ln in result.stdout.strip().splitlines() if ln.startswith("host-access ")),
+                "",
+            )
+            _notify(icon, f"host-access diag включён{f' — {line[:120]}' if line else ''}"[:200])
+        else:
+            line = (result.stderr.strip().splitlines() or result.stdout.strip().splitlines() or ["без вывода"])[-1]
+            _notify(icon, f"host-access enable diag: {line[:150]}")
 
     _background(icon, work)
 
@@ -381,6 +406,11 @@ def _build_menu():
         pystray.MenuItem("Скопировать маскированный", lambda i, it: _copy_block(i, full=False)),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(lambda i: f"Host-access: {_host_access_tier()}", None, enabled=False),
+        pystray.MenuItem(
+            "Host-access: включить diag",
+            lambda i, it: _host_access_enable_diag(i),
+            visible=lambda i: _host_access_tier() in ("off", "?"),
+        ),
         pystray.MenuItem(
             "Выключить host-access (kill-switch)",
             lambda i, it: _host_access_kill(i),

@@ -64,9 +64,9 @@ def test_resolve_wraps_cmd_shim(monkeypatch):
         pytest.skip("Windows cmd shim resolution")
     monkeypatch.setattr(hostos.shutil, "which", lambda name: r"C:\tools\npm.cmd" if name == "npm" else None)
     resolved = hostos._resolve(["npm", "install", "pkg"])
-    assert resolved[:2] == ["cmd", "/c"]
-    assert resolved[2].lower().endswith("npm.cmd")
-    assert resolved[3:] == ["install", "pkg"]
+    assert isinstance(resolved, str)
+    assert "system32\\cmd.exe\" /c" in resolved.lower()
+    assert '"C:\\tools\\npm.cmd" install pkg' in resolved
 
 
 def test_spawn_missing_binary_raises_oserror():

@@ -511,7 +511,8 @@ def test_action_payload_over_cap_is_dropped(monkeypatch, tmp_path):
     rdm = service._rdm()
 
     def fake_issue_tokens() -> int:
-        print("x" * (64 * 1024 + 1))
+        # '!' не попадает под urlsafe-token redaction: тестируется именно payload cap.
+        print("!" * (64 * 1024 + 1))
         return 0
 
     monkeypatch.setattr(rdm.cli, "_issue_tokens", fake_issue_tokens)

@@ -139,6 +139,41 @@ def test_wsl_path_conversion() -> None:
     assert runtime.WslBackend._wsl_path("/already/posix") == "/already/posix"
 
 
+def _wsl_script_capture(backend: runtime.WslBackend, monkeypatch) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    def fake_wsl(*args, timeout=120):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+    monkeypatch.setattr(backend, "_wsl", fake_wsl)
+    return calls
+
+
+def test_wsl_bridge_installed_requires_dist_integrity(monkeypatch) -> None:
+    backend = runtime.WslBackend({}, "Ubuntu")
+    calls = _wsl_script_capture(backend, monkeypatch)
+
+    assert backend._bridge_installed() is True
+    script = calls[0][2]
+    assert "dist_hash()" in script
+    assert "sha256sum" in script
+    assert "sed -n '2p' .install-ok" in script
+    assert '"dist=$(dist_hash)"' in script
+
+
+def test_wsl_install_writes_commit_and_dist_integrity_marker(monkeypatch) -> None:
+    backend = runtime.WslBackend({}, "Ubuntu")
+    calls = _wsl_script_capture(backend, monkeypatch)
+
+    assert backend._install_bridge() is True
+    script = calls[0][2]
+    assert "bridge_dist=\"$(dist_hash)\"" in script
+    assert "test -n \"$bridge_dist\"" in script
+    assert "printf '%s\\ndist=%s\\n'" in script
+    assert "\"$bridge_dist\" > .install-ok" in script
+
+
 def test_detect_caches_snapshot(monkeypatch) -> None:
     calls = {"info": 0, "wsl": 0}
     monkeypatch.setattr(runtime, "docker_available", lambda: calls.__setitem__("info", calls["info"] + 1) or True)
@@ -219,6 +254,9 @@ def test_install_bridge_passes_cwd_to_npm(monkeypatch, tmp_path) -> None:
 
     def fake_run(argv, timeout=15, cwd=None):
         calls.append((argv, cwd))
+        if argv[:2] == ["/bin/npm", "run"] and "build" in argv:
+            (backend.bridge_dir / "dist").mkdir(exist_ok=True)
+            (backend.bridge_dir / "dist" / "index.js").write_text("built\n", encoding="utf-8")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(runtime, "_run_quiet", fake_run)
@@ -227,8 +265,10 @@ def test_install_bridge_passes_cwd_to_npm(monkeypatch, tmp_path) -> None:
     assert len(npm_calls) == 3
     for _argv, cwd in npm_calls:
         assert cwd == backend.bridge_dir
-    # маркер пишется только после всех шагов
-    assert (backend.bridge_dir / ".install-ok").read_text(encoding="utf-8").strip() == runtime.BRIDGE_COMMIT
+    # маркер пишется только после всех шагов и содержит dist-manifest
+    marker_lines = (backend.bridge_dir / ".install-ok").read_text(encoding="utf-8").splitlines()
+    assert marker_lines[0] == runtime.BRIDGE_COMMIT
+    assert marker_lines[1].startswith("dist=")
 
 
 def test_bridge_not_installed_without_marker(monkeypatch, tmp_path) -> None:
@@ -239,7 +279,12 @@ def test_bridge_not_installed_without_marker(monkeypatch, tmp_path) -> None:
     backend.bridge_dir.mkdir(parents=True)
     (backend.bridge_dir / "package.json").write_text("{}", encoding="utf-8")
     assert backend._bridge_installed() is False
-    (backend.bridge_dir / ".install-ok").write_text(runtime.BRIDGE_COMMIT + "\n", encoding="utf-8")
+    (backend.bridge_dir / "dist").mkdir(exist_ok=True)
+    (backend.bridge_dir / "dist" / "index.js").write_text("built\n", encoding="utf-8")
+    (backend.bridge_dir / ".install-ok").write_text(
+        f"{runtime.BRIDGE_COMMIT}\ndist={backend._dist_integrity()}\n",
+        encoding="utf-8",
+    )
     assert backend._bridge_installed() is True
 
 

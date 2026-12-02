@@ -44,9 +44,12 @@ Gateway — четвёртая поверхность доступа после 
 Host-access — пятая, опциональная поверхность (по умолчанию `off`): отдельный
 MCP на машине оператора с тулами `host_*` — диагностика сети/диска/процессов/
 служб (тир `diag`) и мутации вроде winget, очистки `%TEMP%` и управления службами
-(тир `admin`). Произвольного shell нет намеренно: каждый тул — фиксированная
-операция с валидированными аргументами, отдельный токен `HOSTMCP_TOKEN`,
-hash-chain аудит в `%LOCALAPPDATA%dm-hostmcpudit.log`, при элевации
+(тир `admin`). По умолчанию произвольного shell нет: каждый тул — фиксированная
+операция с валидированными аргументами. Tier-3 shell (`host_shell_*`) — только
+явный persistent opt-in оператора (`host_shell_enabled=true` в профиле при
+`host_access=admin`), живёт внутри TTL-гранта с полным аудитом argv и отзывается
+kill-switch'ем. Отдельный токен `HOSTMCP_TOKEN`,
+hash-chain аудит в `%LOCALAPPDATA%\rdm-hostmcp\audit.log`, при элевации
 admin-тир degrade'ится в diag. Включение: `python home/devbox.py host-access
 enable diag` (или `admin` на время задачи), выключение — `host-access disable`
 (kill-switch есть и в трее). Подробности — `home/README.md` §10.5.
@@ -71,6 +74,8 @@ python devbox.py start <имя>     # профиль + стек + ingress + бл
 
 Публичный вход: `docker compose logs cloudflared-ingress | Select-String trycloudflare`.
 Дальше агенту отдаётся `INGRESS` + токены — полный цикл в `ARENA.md`.
+Docker нужен только контейнерному рантайму toolbox; host-access — host-процессы
+и работает без Docker Desktop (альтернативные рантаймы — `RUNTIME` в `.env`).
 Проверка окружения (pytest/ruff) — в разделе «Разработка».
 
 ## Cockpit — лицо devbox для человека

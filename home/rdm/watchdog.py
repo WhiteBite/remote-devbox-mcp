@@ -108,19 +108,115 @@ def _log(path: pathlib.Path, message: str) -> None:
         handle.write(f"{datetime.datetime.now().isoformat()} {message}\n")
 
 
+def _restart_host_services_guarded(active: str, env_map: dict[str, str], log_path: pathlib.Path) -> None:
+    """Restart host-services только внутри action_lock и по профилю, перечитанному в lock.
+
+    Иначе было check-then-act окно: watchdog мог реанимировать hostmcp между
+    kill-switch'ем и записью host_access=off. При off дополнительно делаем
+    reconcile stray backend'ов по точному cmdline-маркеру независимо от порта.
+    """
+    try:
+        lock = hostos.action_lock(procman.action_lock_path(), timeout=0.0)
+        lock.__enter__()
+    except hostos.ActionLockError:
+        _log(log_path, "host services dead: cli action in flight, skip restart")
+        return
+    try:
+        from rdm import cli as _cli
+
+        profile_path = profiles.find(active)
+        if profile_path is None:
+            return
+        profile = _cli._with_runner(profiles.load(profile_path), active)
+        if getattr(profile, "host_access", "off") == "off":
+            retired = procman.retire_hostmcp_entries(active)
+            stray = procman.kill_stray_hostmcp_processes()
+            if retired or stray:
+                _log(log_path, f"host_access=off reconcile: retired {retired or '∅'} stray {stray or '∅'}")
+            # off выключает только hostmcp; runner/projective host-services
+            # всё ещё подлежат обычному watchdog-restart ниже.
+        if not _host_services_stale(active):
+            return
+        _log(log_path, "host services dead: restart")
+        env_file = _cli.envfile.EnvFile.load(_cli.ENV_FILE)
+        before_token = env_file.get("HOSTMCP_TOKEN") or ""
+        hostmcp_token = _cli._ensure_hostmcp_token(env_file, profile)
+        if hostmcp_token != before_token:
+            env_file.write(_cli.ENV_FILE)
+            env_map.update(env_file.as_map())
+        procman.restart_host_services(
+            profile,
+            active,
+            _HOME,
+            env_map.get("MCP_PUBLIC_TOKEN", ""),
+            hostmcp_token=hostmcp_token,
+        )
+        fresh = _cli.envfile.EnvFile.load(_cli.ENV_FILE).as_map()
+        if profile.exposed_mcps and fresh.get("GATEWAY_TOKEN"):
+            procman.start_gateway(profile, fresh["GATEWAY_TOKEN"], _HOME)
+        else:
+            procman.stop_gateway()
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def _reconcile_host_access_off(active: str, log_path: pathlib.Path) -> None:
+    """Периодический reconcile: durable off важнее любых stray hostmcp процессов."""
+    path = profiles.find(active)
+    if path is None:
+        return
+    try:
+        profile = profiles.load(path)
+    except (OSError, ValueError):
+        return
+    if getattr(profile, "host_access", "off") != "off":
+        return
+    try:
+        with hostos.action_lock(procman.action_lock_path(), timeout=0.0):
+            # Профиль обязан быть перечитан внутри lock: cheap-check выше мог
+            # увидеть off непосредственно перед enable, и без повторного чтения
+            # reconcile убил бы только что легально поднятый hostmcp.
+            try:
+                locked_profile = profiles.load(path)
+            except (OSError, ValueError):
+                return
+            if getattr(locked_profile, "host_access", "off") != "off":
+                return
+            retired = procman.retire_hostmcp_entries(active)
+            stray = procman.kill_stray_hostmcp_processes()
+    except hostos.ActionLockError:
+        return
+    if retired or stray:
+        _log(log_path, f"host_access=off reconcile: retired {retired or '∅'} stray {stray or '∅'}")
+
+
 def _acquire_single_instance(log_path: pathlib.Path) -> bool:
     path = procman.watchdog_pids_path()
-    for pid, recorded, marker in procman._read_entries(path):
-        # venv-спавн: pidfile держит pid лончера, реальный процесс — его ребёнок
-        if pid not in (os.getpid(), os.getppid()) and hostos.owned(pid, recorded, marker):
-            _log(log_path, f"watchdog already running (pid {pid})")
-            print(f"watchdog уже запущен (pid {pid}); выходим")
-            return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    procman._write_entries(
-        path, [(os.getpid(), hostos.create_time(os.getpid()), procman._WATCHDOG_MARKER)]
-    )
-    return True
+    # check-then-write без блокировки проигрывал гонку двум одновременно
+    # стартующим watchdog'ам (оба видели пустой pidfile и оба записывались).
+    # Отдельный lock-файл именно для single-instance: общий action_lock здесь
+    # нельзя — его держат длинные cli-операции, и watchdog не должен глохнуть
+    # на старте от чужого use/enable.
+    instance_lock = path.parent / "watchdog-instance.lock"
+    try:
+        # Таймаут короткий: critical section — микросекунды, поэтому проигравший
+        # конкурент дождётся освобождения и честно увидит pidfile победителя.
+        with hostos.action_lock(instance_lock, timeout=2.0):
+            for pid, recorded, marker in procman._read_entries(path):
+                # venv-спавн: pidfile держит pid лончера, реальный процесс — его ребёнок
+                if pid not in (os.getpid(), os.getppid()) and hostos.owned(pid, recorded, marker):
+                    _log(log_path, f"watchdog already running (pid {pid})")
+                    print(f"watchdog уже запущен (pid {pid}); выходим")
+                    return False
+            path.parent.mkdir(parents=True, exist_ok=True)
+            procman._write_entries(
+                path, [(os.getpid(), hostos.create_time(os.getpid()), procman._WATCHDOG_MARKER)]
+            )
+            return True
+    except hostos.ActionLockError:
+        _log(log_path, "watchdog single-instance lock занят; выходим")
+        print("watchdog single-instance lock занят конкурентом; выходим")
+        return False
 
 
 def _release_single_instance() -> None:
@@ -204,34 +300,10 @@ def run(
                             time.sleep(RECREATE_DELAY)
                     else:
                         _log(log_path, f"tunnel probe fails: {url or 'no url'} — туннель внешний, пересоздавать нечего")
-                if active and _host_services_stale(active):
-                    if _cli_action_in_flight():
-                        _log(log_path, "host services dead: cli action in flight, skip restart")
-                    else:
-                        _log(log_path, "host services dead: restart")
-                        profile_path = profiles.find(active)
-                        if profile_path is not None:
-                            from rdm import cli as _cli
-
-                            profile = _cli._with_runner(profiles.load(profile_path), active)
-                            env_file = _cli.envfile.EnvFile.load(_cli.ENV_FILE)
-                            before_token = env_file.get("HOSTMCP_TOKEN") or ""
-                            hostmcp_token = _cli._ensure_hostmcp_token(env_file, profile)
-                            if hostmcp_token != before_token:
-                                env_file.write(_cli.ENV_FILE)
-                                env_map.update(env_file.as_map())
-                            procman.restart_host_services(
-                                profile,
-                                active,
-                                _HOME,
-                                env_map.get("MCP_PUBLIC_TOKEN", ""),
-                                hostmcp_token=hostmcp_token,
-                            )
-                            fresh = _cli.envfile.EnvFile.load(_cli.ENV_FILE).as_map()
-                            if profile.exposed_mcps and fresh.get("GATEWAY_TOKEN"):
-                                procman.start_gateway(profile, fresh["GATEWAY_TOKEN"], _HOME)
-                            else:
-                                procman.stop_gateway()
+                if active:
+                    _reconcile_host_access_off(active, log_path)
+                    if _host_services_stale(active):
+                        _restart_host_services_guarded(active, env_map, log_path)
                 toolbox_state_now = backend.toolbox_state()
                 if toolbox_state_now != toolbox_state:
                     _log(log_path, f"toolbox state: {toolbox_state_now}")

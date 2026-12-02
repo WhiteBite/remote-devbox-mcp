@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 import secrets
+import sys
 
 from rdm import docker, hostos, netprobe, ports, procman, profiles, runtime
 from rdm.events import sink
@@ -101,6 +102,13 @@ def _hostmcp_check(profile: profiles.Profile, report: _Report) -> None:
     if profile.host_access == "off":
         return
     port = profile.host_mcp_port or ports.DEFAULT_HOSTMCP_PORT
+    if sys.platform != "win32":
+        report.check(
+            "hostmcp platform",
+            False,
+            "host-access v1 поддерживается только на Windows; host-access enable взаимно отклоняется до мутаций",
+        )
+        return
     proxy = netprobe.can_connect(port)
     backend = netprobe.can_connect(port + 1)
     report.check(
@@ -108,6 +116,37 @@ def _hostmcp_check(profile: profiles.Profile, report: _Report) -> None:
         proxy and backend,
         "devbox.py host-access disable && devbox.py host-access enable <tier> или devbox.py use <имя>",
     )
+    owners = []
+    for busy in (port, port + 1):
+        pid = hostos.find_pid_by_port(busy)
+        if pid is None:
+            continue
+        ours = procman.hostmcp_pair_process(pid)
+        if not ours:
+            exe = hostos.process_exe(pid) or "unknown-exe"
+            owners.append(f":{busy} pid={pid} exe={exe}")
+    report.check(
+        "hostmcp port owner",
+        not owners,
+        "порты держит чужой процесс: " + "; ".join(owners),
+    )
+    report.check(
+        "hostmcp bearer auth probe",
+        netprobe.bearer_challenge(port + 1),
+        "backend не вернул JSON 401 без токена — возможно слушает чужой процесс или middleware мертво",
+    )
+    try:
+        from rdm import cli as _cli
+
+        effective = _cli.read_hostmcp_effective_status()
+    except (ImportError, OSError, ValueError):
+        effective = {}
+    if effective:
+        tier = str(effective.get("tier") or profile.host_access)
+        degraded = bool(effective.get("degraded")) or tier != profile.host_access
+        print(f"[INFO] hostmcp effective tier: {tier}" + (" (degraded by elevation policy)" if degraded else ""))
+    else:
+        print("[WARN] hostmcp effective tier: marker отсутствует/протух — перезапусти devbox.py host-access restart")
 
 
 def _runtime_drift_check(env_map: dict[str, str], report: _Report) -> None:

@@ -14,6 +14,7 @@ cli/watchdog/doctor/netprobe ничего не знают про compose: вся
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -25,13 +26,24 @@ import sys
 import threading
 import time
 
-from rdm import docker, hostos, procman
+from rdm import childproc, docker, hostos, procman
 
 # Зеркало в контролируемом org: апстрим nmt3325/notioncode проверен как MIT
 # 2026-12-02 и запинен снапшотом в WhiteBite/notioncode-bridge-mirror.
 BRIDGE_REPO = "https://github.com/WhiteBite/notioncode-bridge-mirror.git"
 BRIDGE_COMMIT = "4a6e45c58ecd2aad47f867aea35e0e8aaf9bac15"
 BRIDGE_PORT = 8787
+# WSL-side dist integrity: deterministic manifest-hash через sha256sum без
+# зависимости от python внутри произвольного дистрибутива. Контролируем только
+# случайную/частичную порчу артефакта: локальный attacker может переписать и
+# marker, и dist одновременно (та же честная граница, что у host backend).
+_WSL_DIST_HASH_FN = (
+    "dist_hash() { "
+    "(cd dist 2>/dev/null && test -f index.js && "
+    "find . -type f -print0 | sort -z | "
+    "xargs -0 sha256sum 2>/dev/null | sha256sum | awk '{print $1}'); "
+    "}; "
+)
 TOOLBOX_MARKER = "start:http"
 _TUNNEL_MARKER = "cloudflared"
 _RELAY_MARKER = "localtunnel"
@@ -519,11 +531,39 @@ class HostBackend:
         self._ensure_marker_excluded()
         return True
 
-    def _bridge_installed(self) -> bool:
-        # Маркер пишется только после ВСЕХ npm-шагов, но даже валидный маркер
-        # пропускает лишь npm ci/build — provenance проверяется всегда.
+    def _dist_integrity(self) -> str:
+        """Manifest-hash всего dist/ моста после npm build.
+
+        Дешёвый anti-tamper слой поверх git provenance: маркер содержит digest
+        относительных путей+содержимого dist, а spawn проверяет его заново.
+        Граница честная: локальный attacker с write-доступом может переписать и
+        dist, и `.install-ok` одновременно — это не защита от компрометации
+        машины, а контроль случайной/частичной порчи артефакта после build.
+        """
+        root = self.bridge_dir / "dist"
+        if not (root / "index.js").is_file():
+            return ""
+        digest = hashlib.sha256()
         try:
-            marker_ok = self._install_marker().read_text(encoding="utf-8").strip() == BRIDGE_COMMIT
+            files = sorted(path for path in root.rglob("*") if path.is_file())
+            for path in files:
+                relative = path.relative_to(root).as_posix().encode("utf-8")
+                data = path.read_bytes()
+                digest.update(relative + b"\0" + str(len(data)).encode("ascii") + b"\0")
+                digest.update(hashlib.sha256(data).digest())
+        except OSError:
+            return ""
+        return digest.hexdigest()
+
+    def _marker_payload_ok(self, text: str) -> bool:
+        lines = text.splitlines()
+        return len(lines) >= 2 and lines[0].strip() == BRIDGE_COMMIT and lines[1].strip() == f"dist={self._dist_integrity()}"
+
+    def _bridge_installed(self) -> bool:
+        # Маркер пишется только после ВСЕХ npm-шагов и включает dist-manifest;
+        # provenance git-проверяется всегда, dist-integrity — перед каждым spawn.
+        try:
+            marker_ok = self._marker_payload_ok(self._install_marker().read_text(encoding="utf-8"))
         except OSError:
             return False
         return marker_ok and not self._bridge_provenance_error()
@@ -560,8 +600,13 @@ class HostBackend:
                 self._install_marker().unlink(missing_ok=True)
                 return False
         self._warm_native_cache()
+        dist_integrity = self._dist_integrity()
+        if not dist_integrity:
+            print("host runtime: bridge build не дал dist/index.js — маркер не пишу", file=sys.stderr)
+            self._install_marker().unlink(missing_ok=True)
+            return False
         try:
-            self._install_marker().write_text(BRIDGE_COMMIT + "\n", encoding="utf-8")
+            self._install_marker().write_text(f"{BRIDGE_COMMIT}\ndist={dist_integrity}\n", encoding="utf-8")
         except OSError:
             return False
         provenance_error = self._bridge_provenance_error()
@@ -749,7 +794,9 @@ class HostBackend:
             argv,
             stdout_path=log_dir / "stdout.log",
             stderr_path=log_dir / "stderr.log",
-            env=procman._base_child_env(),
+            # cloudflared/localtunnel — доверенные tunnel helper'ы: в корпоративной
+            # сети наружу они ходят только через системный прокси.
+            env=childproc.infra_child_env(),
         )
         procman._write_entries(self._pids(service), [(pid, hostos.create_time(pid), marker)])
         return 0
@@ -834,10 +881,14 @@ class WslBackend(HostBackend):
 
     def _bridge_installed(self) -> bool:
         # Как у host-backend: marker пропускает только npm ci/build, provenance
-        # (origin + pinned HEAD + чистое дерево) проверяется при каждом старте.
+        # (origin + pinned HEAD + чистое дерево + dist-manifest) проверяется
+        # при каждом старте. Однострочный legacy-marker не принимается.
         script = (
             "cd ~/.devbox/bridge 2>/dev/null && "
-            f"test \"$(cat .install-ok 2>/dev/null)\" = {shlex.quote(BRIDGE_COMMIT)} && "
+            + _WSL_DIST_HASH_FN
+            + f"test \"$(sed -n '1p' .install-ok 2>/dev/null)\" = {shlex.quote(BRIDGE_COMMIT)} && "
+            "test -n \"$(dist_hash)\" && "
+            "test \"$(sed -n '2p' .install-ok 2>/dev/null)\" = \"dist=$(dist_hash)\" && "
             f"test \"$(git remote get-url origin 2>/dev/null)\" = {shlex.quote(BRIDGE_REPO)} && "
             f"test \"$(git rev-parse HEAD 2>/dev/null)\" = {shlex.quote(BRIDGE_COMMIT)} && "
             "test -z \"$(git status --porcelain 2>/dev/null)\""
@@ -852,13 +903,16 @@ class WslBackend(HostBackend):
             f"git clone {shlex.quote(BRIDGE_REPO)} ~/.devbox/bridge; "
             "fi; "
             "cd ~/.devbox/bridge; "
-            f"if [ \"$(git remote get-url origin)\" != {shlex.quote(BRIDGE_REPO)} ]; then "
+            + _WSL_DIST_HASH_FN
+            + f"if [ \"$(git remote get-url origin)\" != {shlex.quote(BRIDGE_REPO)} ]; then "
             "echo 'bridge origin mismatch' >&2; exit 1; fi; "
             "git fetch origin main >/dev/null 2>&1 || true; "
             f"git reset --hard {shlex.quote(BRIDGE_COMMIT)}; git clean -fd; "
             "grep -qxF '.install-ok' .git/info/exclude 2>/dev/null || echo '.install-ok' >> .git/info/exclude; "
             "npm ci; npm run build; npm run setup:native; "
-            f"printf '%s\\n' {shlex.quote(BRIDGE_COMMIT)} > .install-ok; "
+            "bridge_dist=\"$(dist_hash)\"; "
+            "test -n \"$bridge_dist\"; "
+            f"printf '%s\\ndist=%s\\n' {shlex.quote(BRIDGE_COMMIT)} \"$bridge_dist\" > .install-ok; "
             "test -z \"$(git status --porcelain)\""
         )
         result = self._wsl("bash", "-lc", script, timeout=900)
@@ -881,14 +935,31 @@ class WslBackend(HostBackend):
         procman._free_port(BRIDGE_PORT, (TOOLBOX_MARKER, _TUNNEL_MARKER))
         log_dir = self._log_dir("toolbox")
         env = _toolbox_env(self.env_map, self._wsl_path(self.env_map.get("PROJECT_DIR", "")))
-        exports = " ".join(f"{key}={shlex.quote(value)}" for key, value in env.items() if key.startswith(("OPENCODE_", "GIT_", "TOOLCHAIN", "SETUP_")))
+        # OPENCODE_MCP_STATE_DIR из _toolbox_env — Windows-путь хоста; внутри WSL
+        # мост обязан писать состояние в linux-native home дистрибутива, иначе
+        # state уходил в несуществующий /mnt/-путь или литеральный C:\...
+        # Значение — фиксированная константа с $HOME: двойные кавычки (не
+        # shlex.quote) сознательно, чтобы bash раскрыл $HOME на стороне WSL.
+        env["OPENCODE_MCP_STATE_DIR"] = "$HOME/.devbox/state"
+        parts = []
+        for key, value in env.items():
+            if not key.startswith(("OPENCODE_", "GIT_", "TOOLCHAIN", "SETUP_")):
+                continue
+            if key == "OPENCODE_MCP_STATE_DIR":
+                parts.append(f'{key}="{value}"')
+            else:
+                parts.append(f"{key}={shlex.quote(value)}")
+        exports = " ".join(parts)
         script = (
             "mkdir -p ~/.devbox/state && cd ~/.devbox/bridge && "
             f"{exports} nohup npm run start:http >>~/.devbox/state/toolbox.log 2>&1 & "
             "echo $! > ~/.devbox/state/toolbox.pid"
         )
         pid = hostos.spawn(
-            ["wsl", "-d", self.distro, "--", "bash", "-c", script],
+            # bash -lc, как в install: login-shell поднимает профиль пользователя
+            # (nvm и т.п. инициализируют PATH там), иначе npm на nvm-системах
+            # находился при install, но не находился при старте демона.
+            ["wsl", "-d", self.distro, "--", "bash", "-lc", script],
             stdout_path=log_dir / "stdout.log",
             stderr_path=log_dir / "stderr.log",
             env=procman._base_child_env(),

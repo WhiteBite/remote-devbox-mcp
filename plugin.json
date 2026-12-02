@@ -47,6 +47,17 @@
         "en": "Stack up/down and profile switching"
       },
       "status": "beta"
+    },
+    {
+      "title": {
+        "ru": "Host-access: диагностика и администрирование ПК оператора",
+        "en": "Host-access: operator PC diagnostics and administration"
+      },
+      "status": "beta",
+      "card": {
+        "ru": "Тиры off/diag/admin: off — поверхность не поднимается; diag — read-only диагностика (сеть, диск, процессы, службы); admin — мутации winget/очистка/службы с подтверждением, UAC и tamper-evident аудитом; kill-switch из CLI, трея и cockpit.",
+        "en": "Tiers off/diag/admin: off — surface down; diag — read-only diagnostics (network, disk, processes, services); admin — winget/cleanup/service mutations gated by confirmation, UAC and a tamper-evident audit; kill-switch from CLI, tray and cockpit."
+      }
     }
   ],
   "changelog": [
@@ -309,7 +320,12 @@
       },
       {
         "name": "host_access_status",
-        "readonly": true
+        "readonly": true,
+        "description": {
+          "ru": "Текущий тир host-access активного профиля (off/diag/admin) и живость процессов host-mcp.",
+          "en": "Current host-access tier of the active profile (off/diag/admin) and host-mcp process liveness."
+        },
+        "params": []
       },
       {
         "name": "host_access_kill",
@@ -325,7 +341,12 @@
         "readonly": false,
         "riskCategories": [
           "host_execution"
-        ]
+        ],
+        "description": {
+          "ru": "Перезапуск включённого host-mcp (kill процессов; watchdog/use поднимает заново). При host_access=off отклоняется fail-closed.",
+          "en": "Restart the enabled host-mcp (kills processes; watchdog/use brings it back). Rejected fail-closed when host_access=off."
+        },
+        "params": []
       },
       {
         "name": "host_access_disable",
@@ -334,7 +355,12 @@
           "host_execution",
           "control_plane_mutation",
           "secret_access"
-        ]
+        ],
+        "description": {
+          "ru": "Kill-switch: host_access=off в профиле, остановка процессов host-mcp, ротация HOSTMCP_TOKEN. Watchdog поверхность не воскресит.",
+          "en": "Kill-switch: host_access=off in the profile, host-mcp processes stopped, HOSTMCP_TOKEN rotated. The watchdog will not resurrect the surface."
+        },
+        "params": []
       },
       {
         "name": "host_access_enable",
@@ -343,6 +369,36 @@
           "host_execution",
           "control_plane_mutation",
           "secret_access"
+        ],
+        "description": {
+          "ru": "Включить host-access тир diag (read-only диагностика ПК) или admin (мутации winget/службы/очистка). admin требует confirm=true. Пишет профиль и применяет use.",
+          "en": "Enable host-access tier diag (read-only PC diagnostics) or admin (winget/service/cleanup mutations). admin requires confirm=true. Writes the profile and applies use."
+        },
+        "params": [
+          {
+            "name": "tier",
+            "type": "string",
+            "required": true,
+            "enum": [
+              "off",
+              "diag",
+              "admin"
+            ],
+            "description": {
+              "ru": "Целевой тир: diag — read-only, admin — мутации (нужен confirm), off — эквивалент disable.",
+              "en": "Target tier: diag read-only, admin mutations (needs confirm), off equals disable."
+            }
+          },
+          {
+            "name": "confirm",
+            "type": "boolean",
+            "required": false,
+            "default": false,
+            "description": {
+              "ru": "Обязателен true для тира admin: оператор подтверждает installer-исполнение, UAC и blast radius.",
+              "en": "Must be true for the admin tier: the operator confirms installer execution, UAC and blast radius."
+            }
+          }
         ]
       },
       {

@@ -310,11 +310,12 @@ def test_winget_commands_pin_official_source(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     calls = []
 
-    def fake_run(argv, timeout=20):
+    def fake_run(argv, timeout=20, *, cwd=None):
         calls.append(argv)
         return {"exit_code": 0, "stdout": "", "stderr": ""}
 
     monkeypatch.setattr(hostmcp, "_run", fake_run)
+    monkeypatch.setattr(hostmcp, "_winget_exe", lambda: r"C:\WindowsApps\winget.exe")
     server = hostmcp.make_server("admin")
     out = json.loads(_call(server, "host_package_install", {"package_id": "Git.Git", "version": ""}))
     assert out["exit_code"] == 0

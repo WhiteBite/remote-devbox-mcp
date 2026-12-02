@@ -30,6 +30,16 @@ def _fixture(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, host_access: st
     monkeypatch.setenv("RDM_PROJECTS_DIR", str(projects))
     rdm = service._rdm()
     monkeypatch.setattr(rdm.cli, "ENV_FILE", env_path)
+    # Lifecycle-тесты service не запускают настоящие процессы: fast-pipeline
+    # проверяется отдельными regression-тестами cli/procman.
+    monkeypatch.setattr(
+        rdm.cli,
+        "apply_host_access_fast",
+        lambda name, *, verify_timeout=15.0: {"ok": True, "ready": True, "verified_stopped": True, "report": []},
+    )
+    monkeypatch.setattr(rdm.cli, "_hostmcp_preflight", lambda port: [])
+    monkeypatch.setattr(rdm.procman, "kill_stray_hostmcp_processes", lambda: [])
+    monkeypatch.setattr(service.sys, "platform", "win32")
     return profile_path, env_path
 
 
@@ -83,7 +93,8 @@ def test_host_access_enable_admin_requires_confirm_and_generates_token(
 
     assert accepted["accepted"] is True
     assert accepted["tier"] == "admin"
-    assert submitted == [("apply_use", "alpha")]
+    assert submitted == []
+    assert accepted["ready"] is True
     assert json.loads(profile_path.read_text(encoding="utf-8"))["host_access"] == "admin"
     env_text = env_path.read_text(encoding="utf-8")
     token_line = next(line for line in env_text.splitlines() if line.startswith("HOSTMCP_TOKEN="))
@@ -105,7 +116,7 @@ def test_host_access_enable_off_kills_rotates_and_queues_apply(
         lambda fn_name, *args, **kwargs: submitted.append((fn_name, args[0])) or {"accepted": True},
     )
     monkeypatch.setattr(rdm.hostos, "find_pid_by_port", lambda port: 1000 + port)
-    monkeypatch.setattr(rdm.hostos, "cmdline_matches", lambda pid, marker: True)
+    monkeypatch.setattr(rdm.procman, "hostmcp_pair_process", lambda pid: True)
     monkeypatch.setattr(rdm.hostos, "kill_tree", lambda pid: None)
 
     result = service.host_access_enable("off")
@@ -113,7 +124,7 @@ def test_host_access_enable_off_kills_rotates_and_queues_apply(
     assert result["accepted"] is True
     assert result["token_rotated"] is True
     assert len(result["killed"]) == 2
-    assert submitted == [("apply_use", "alpha")]
+    assert submitted == []
     assert json.loads(profile_path.read_text(encoding="utf-8"))["host_access"] == "off"
     assert "HOSTMCP_TOKEN=old-host-token" not in env_path.read_text(encoding="utf-8")
 
@@ -133,7 +144,7 @@ def test_host_access_disable_writes_off_kills_and_rotates_token(
     rdm = service._rdm()
     kills: list[int] = []
     monkeypatch.setattr(rdm.hostos, "find_pid_by_port", lambda port: 1000 + port)
-    monkeypatch.setattr(rdm.hostos, "cmdline_matches", lambda pid, marker: True)
+    monkeypatch.setattr(rdm.procman, "hostmcp_pair_process", lambda pid: True)
     monkeypatch.setattr(rdm.hostos, "kill_tree", lambda pid: kills.append(pid))
 
     result = service.host_access_disable()
@@ -156,13 +167,14 @@ def test_host_access_restart_kills_without_disabling_profile(
     profile_path, env_path = _fixture(monkeypatch, tmp_path, host_access="diag")
     rdm = service._rdm()
     monkeypatch.setattr(rdm.hostos, "find_pid_by_port", lambda port: 1000 + port)
-    monkeypatch.setattr(rdm.hostos, "cmdline_matches", lambda pid, marker: True)
+    monkeypatch.setattr(rdm.procman, "hostmcp_pair_process", lambda pid: True)
     monkeypatch.setattr(rdm.hostos, "kill_tree", lambda pid: None)
 
     result = service.host_access_restart()
 
-    assert len(result["killed"]) == 2
-    assert "watchdog может перезапустить" in result["note"]
+    assert result["restarted"] is True
+    assert result["ready"] is True
+    assert "синхронно" in result["note"]
     assert json.loads(profile_path.read_text(encoding="utf-8"))["host_access"] == "diag"
     assert "HOSTMCP_TOKEN=old-host-token" in env_path.read_text(encoding="utf-8")
 
@@ -208,3 +220,46 @@ def test_profile_put_rejects_host_shell_enabled_change(monkeypatch: pytest.Monke
     assert result["valid"] is False
     assert any("host_shell_enabled" in error for error in result["errors"])
     assert "host_shell_enabled" not in json.loads(profile_path.read_text(encoding="utf-8"))
+
+
+
+def test_host_access_enable_failure_kills_old_boundary_and_rolls_back(monkeypatch, tmp_path):
+    profile_path, _ = _fixture(monkeypatch, tmp_path, host_access="diag")
+    rdm = service._rdm()
+    monkeypatch.setattr(
+        rdm.cli,
+        "apply_host_access_fast",
+        lambda name, *, verify_timeout=15.0: {"ok": False, "ready": False, "error": "synthetic readiness failure", "report": []},
+    )
+    retired = []
+    killed = []
+    strays = []
+    monkeypatch.setattr(rdm.procman, "retire_hostmcp_entries", lambda name: retired.append(name) or [10])
+    monkeypatch.setattr(rdm.procman, "kill_hostmcp_processes", lambda port: killed.append(port) or [11])
+    monkeypatch.setattr(rdm.procman, "kill_stray_hostmcp_processes", lambda: strays.append("scan") or [])
+
+    result = service.host_access_enable("admin", confirm=True)
+
+    assert result["accepted"] is False
+    assert result["rollback_tier"] == "diag"
+    assert retired == ["alpha"]
+    assert killed
+    assert strays
+    data = json.loads(profile_path.read_text(encoding="utf-8"))
+    # rollback тоже failed => hard-kill обязан быть durable: профиль forced off,
+    # иначе watchdog легально пересоздал бы hostmcp по прежнему tier.
+    assert data["host_access"] == "off"
+
+
+
+def test_host_access_enable_preflight_failure_leaves_profile_unmodified(monkeypatch, tmp_path):
+    profile_path, _ = _fixture(monkeypatch, tmp_path)
+    rdm = service._rdm()
+    monkeypatch.setattr(rdm.cli, "_hostmcp_preflight", lambda port: ["port 8801 занят pid=42 exe=evil.exe"])
+
+    result = service.host_access_enable("diag", confirm=True)
+
+    assert result["accepted"] is False
+    assert result["profile_changed"] is False
+    assert "pid=42" in result["reason"]
+    assert "host_access" not in json.loads(profile_path.read_text(encoding="utf-8"))

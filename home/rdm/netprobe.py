@@ -25,12 +25,19 @@ def _loopback_url(url: str) -> bool:
 
 
 def probe_http(url: str, token: str | None, timeout: float = 10.0) -> int:
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    request = urllib.request.Request(url, headers=headers)
-    # Direct-opener нужен только loopback: мёртвый системный прокси не должен
-    # вешать локальный detect. Публичные tunnel-пробы наоборот обязаны уважать
-    # корпоративный proxy, иначе в ограниченной сети ложно считаются мёртвыми.
-    opener = _DIRECT_OPENER if _loopback_url(url) else urllib.request.build_opener()
+    try:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        request = urllib.request.Request(url, headers=headers)
+        # Direct-opener нужен только loopback: мёртвый системный прокси не должен
+        # вешать локальный detect. Публичные tunnel-пробы наоборот обязаны уважать
+        # корпоративный proxy, иначе в ограниченной сети ложно считаются мёртвыми.
+        # urlsplit/Request на malformed URL (битый IPv6-бракет и т.п.) кидают
+        # ValueError ДО try вокруг open — probe обязан вернуть failure, а не
+        # ронять watchdog/doctor исключением.
+        loopback = _loopback_url(url)
+    except ValueError:
+        return 0
+    opener = _DIRECT_OPENER if loopback else urllib.request.build_opener()
     try:
         with opener.open(request, timeout=timeout) as response:
             return int(response.status)
@@ -46,6 +53,31 @@ def can_connect(port: int, timeout: float = 1.0) -> bool:
             return True
     except OSError:
         return False
+
+
+def bearer_challenge(port: int, path: str = "/mcp", timeout: float = 1.0) -> bool:
+    """401+JSON unauthorized на loopback без токена — auth middleware реально жив.
+
+    Один TCP connect доказывает только занятость порта (возможно чужим процессом);
+    readiness host-mcp проверяет форму ответа bearer-middleware на backend-порту.
+    Системный прокси обходим через direct-opener, как и остальные loopback-пробы.
+    """
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        data=b"{}",
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with _DIRECT_OPENER.open(request, timeout=timeout) as response:
+            body = response.read(512)
+            code = int(response.status)
+    except urllib.error.HTTPError as error:
+        body = error.read(512)
+        code = int(error.code)
+    except (urllib.error.URLError, OSError):
+        return False
+    return code == 401 and b'"unauthorized"' in body.replace(b" ", b"")
 
 
 def _backend(env_map: dict[str, str], compose_file: str | None):

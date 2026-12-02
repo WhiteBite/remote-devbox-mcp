@@ -50,6 +50,7 @@ def test_validate_r14_reports_runner_port():
     profile = Profile(
         project_dir=".",
         host_services=(HostService(port=8792, cmd="run"),),
+        runner_commands=(RunnerCommand(name="x", cmd=("echo",)),),
         runner_port=8796,
         allowed_ports=(8796,),
     )
@@ -65,6 +66,7 @@ def test_validate_r15_reports_runner_port():
     profile = Profile(
         project_dir=".",
         host_services=(HostService(port=8796, cmd="run"), HostService(port=8792, cmd="other")),
+        runner_commands=(RunnerCommand(name="x", cmd=("echo",)),),
         runner_port=8796,
     )
 

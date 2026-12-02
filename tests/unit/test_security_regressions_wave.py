@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -137,8 +138,14 @@ def test_hostmcp_run_uses_minimal_child_env(monkeypatch: pytest.MonkeyPatch) -> 
         pid = 123
         returncode = 0
 
-        def communicate(self, timeout=None):
-            return b"ok", b""
+        def __init__(self):
+            import io
+
+            self.stdout = io.BytesIO(b"ok")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            return 0
 
     def fake_popen(argv, **kwargs):
         captured.update(kwargs)
@@ -151,28 +158,15 @@ def test_hostmcp_run_uses_minimal_child_env(monkeypatch: pytest.MonkeyPatch) -> 
     assert captured["env"] == {"PATH": "safe"}
 
 
-def test_hostmcp_timeout_preserves_partial_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    class FakeProc:
-        pid = 123
-        returncode = None
-        calls = 0
-
-        def communicate(self, timeout=None):
-            self.calls += 1
-            if self.calls == 1:
-                raise subprocess.TimeoutExpired("tool", timeout or 1, output=b"partial-out", stderr=b"partial-err")
-            return b"tail-out", b"tail-err"
-
-        def kill(self):
-            return None
-
-    monkeypatch.setattr(hostmcp.subprocess, "Popen", lambda *args, **kwargs: FakeProc())
-    monkeypatch.setattr(hostmcp.hostos, "kill_tree", lambda pid: None)
-    result = hostmcp._run(["tool"], timeout=1)
+def test_hostmcp_timeout_preserves_partial_output() -> None:
+    # Реальный процесс: partial-output, напечатанный до timeout, обязан попасть
+    # в результат — для долгих winget/sc это единственная диагностика зависания.
+    script = "import sys, time; sys.stdout.write('partial-out\\n'); sys.stdout.flush(); time.sleep(30)"
+    result = hostmcp._run([sys.executable, "-c", script], timeout=1)
     assert result["exit_code"] == 124
     assert result["timeout"] is True
-    assert "partial-out" in result["stdout"] and "tail-out" in result["stdout"]
-    assert "partial-err" in result["stderr"] and "timeout" in result["stderr"]
+    assert "partial-out" in result["stdout"]
+    assert "timeout" in result["stderr"]
 
 
 def test_hostmcp_decode_strips_terminal_control_characters() -> None:
@@ -219,13 +213,15 @@ def test_host_shell_grant_exec_close_and_policy(monkeypatch: pytest.MonkeyPatch,
 
     calls = []
 
-    def fake_run(argv, timeout=20):
+    def fake_run(argv, timeout=20, *, pid_callback=None, cwd=None):
+        if pid_callback is not None:
+            pid_callback(43210)
         calls.append((argv, timeout))
         return {"exit_code": 0, "stdout": "ok", "stderr": ""}
 
     monkeypatch.setattr(hostmcp, "_run", fake_run)
     executed = json.loads(
-        _call(server, "host_shell_exec", {"grant_id": grant, "executable": "python", "args": "--version", "timeout_seconds": "3"})
+        _call(server, "host_shell_exec", {"grant_id": grant, "executable": "mytool", "args": "--version", "timeout_seconds": "3"})
     )
     assert executed["exit_code"] == 0
     assert calls and calls[0][1] == 3
@@ -284,7 +280,12 @@ def test_bridge_provenance_requires_origin_head_and_clean_tree(monkeypatch: pyte
     backend = runtime.HostBackend({})
     backend.bridge_dir = tmp_path / "bridge"
     (backend.bridge_dir / ".git" / "info").mkdir(parents=True)
-    (backend.bridge_dir / ".install-ok").write_text(runtime.BRIDGE_COMMIT + "\n", encoding="utf-8")
+    (backend.bridge_dir / "dist").mkdir(parents=True)
+    (backend.bridge_dir / "dist" / "index.js").write_text("console.log('ok')\n", encoding="utf-8")
+    (backend.bridge_dir / ".install-ok").write_text(
+        f"{runtime.BRIDGE_COMMIT}\ndist={backend._dist_integrity()}\n",
+        encoding="utf-8",
+    )
 
     def completed(stdout=""):
         return subprocess.CompletedProcess(["git"], 0, stdout, "")
@@ -300,6 +301,9 @@ def test_bridge_provenance_requires_origin_head_and_clean_tree(monkeypatch: pyte
 
     monkeypatch.setattr(backend, "_git_bridge", fake_git)
     assert backend._bridge_installed() is True
+    (backend.bridge_dir / "dist" / "index.js").write_text("tampered\n", encoding="utf-8")
+    assert backend._bridge_installed() is False
+    (backend.bridge_dir / "dist" / "index.js").write_text("console.log('ok')\n", encoding="utf-8")
 
     def dirty_git(*args, timeout=30):
         if args == ("status", "--porcelain"):

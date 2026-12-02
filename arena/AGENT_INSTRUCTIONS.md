@@ -289,8 +289,7 @@ flutter run -d web-server --web-hostname 0.0.0.0 --web-port 8788   # headless-с
 | Нет TTY/interactive | не использовать интерактивные команды |
 | host_* вызов висит/таймаутит | вероятно UAC-окно у оператора; НЕ ретрай-лупить — стоп и доклад пользователю |
 | host_package_* падает с «winget not found» | winget отсутствует/не на PATH у оператора — сообщить пользователю, не ставить самому |
-| 502 с JSON `{"error":"bad_gateway"}` на /p/8801 | ingress жив, но host-mcp процесс не поднят (не стартовал, упал или сработал kill-switch); НЕ обходить и не ретрай-лупить — доклад пользователю (оператор поднимает стек заново или проверяет %LOCALAPPDATA%
-dm-hostmcpudit.log и cockpit) |
+| 502 с JSON `{"error":"bad_gateway"}` на /p/8801 | ingress жив, но host-mcp процесс не поднят (не стартовал, упал или сработал kill-switch); НЕ обходить и не ретрай-лупить — доклад пользователю (оператор поднимает стек заново или проверяет %LOCALAPPDATA%\rdm-hostmcp\audit.log и cockpit) |
 | 502/503 с HTML-страницей Cloudflare на /p/8801 | это край туннеля, а не host-mcp — обычные правила ретрая 502/530 из начала таблицы |
 | 401 на /p/8801 | перепутан токен: host-access требует отдельный HOSTMCP_TOKEN, а не HOST_TOKEN раннера и не MCP_PUBLIC_TOKEN |
 

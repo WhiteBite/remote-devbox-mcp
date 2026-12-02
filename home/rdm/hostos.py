@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 
+from rdm.childproc import base_child_env, shim_cmdline
+
 try:
     import psutil
 except ImportError:
@@ -72,6 +74,41 @@ def process_cwd(pid: int) -> str | None:
         return psutil.Process(pid).cwd()
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return None
+
+
+def process_exe(pid: int) -> str | None:
+    """Executable владельца pid для диагностики коллизий портов."""
+    if psutil is None:
+        return None
+    try:
+        return psutil.Process(pid).exe()
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return None
+
+
+def iter_cmdlines() -> list[tuple[int, list[str]]]:
+    """Снимок cmdline всех читаемых процессов; без psutil reconcile невозможен."""
+    if psutil is None:
+        return []
+    rows: list[tuple[int, list[str]]] = []
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            cmdline = proc.info.get("cmdline") or proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        if cmdline:
+            rows.append((int(proc.info.get("pid") or proc.pid), list(cmdline)))
+    return rows
+
+
+def process_cmdline(pid: int) -> list[str]:
+    """Cmdline одного pid без substring-интерпретации; нужен exact ownership-match."""
+    if psutil is None:
+        return []
+    try:
+        return list(psutil.Process(pid).cmdline())
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return []
 
 
 def cmdline_matches(pid: int, marker: str) -> bool:
@@ -167,15 +204,25 @@ def action_lock(path: pathlib.Path, timeout: float = 10.0, poll: float = 0.05):
         os.close(fd)
 
 
-def _resolve(argv: list[str]) -> list[str]:
+def _resolve(argv: list[str]) -> list[str] | str:
+    """Разрешить exe и безопасно завернуть .cmd/.bat в System32 cmd.exe.
+
+    Возврат строки для шима осознанный: CreateProcess на Windows принимает её
+    как уже разобранную командную строку, а childproc.shim_cmdline квотит аргументы
+    без удвоения кавычек list2cmdline. Голый `cmd` здесь не используется никогда —
+    он резолвится через cwd раньше PATH и потому hijack'абелен.
+    """
     exe = argv[0]
     if not os.path.isabs(exe):
         found = shutil.which(exe)
         if found:
-            exe = found
+            exe = os.path.abspath(found)
     if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
-        return ["cmd", "/c", exe, *argv[1:]]
+        return shim_cmdline(exe, argv[1:])
     return [exe, *argv[1:]]
+
+
+_ENV_UNSET = object()
 
 
 def spawn(
@@ -184,16 +231,24 @@ def spawn(
     cwd: pathlib.Path | str | None = None,
     stdout_path: pathlib.Path | str | None = None,
     stderr_path: pathlib.Path | str | None = None,
-    env: dict[str, str] | None = None,
+    env: dict[str, str] | None | object = _ENV_UNSET,
 ) -> int:
+    """Spawn фонового процесса без неявного наследования секретов родителя.
+
+    production-callers обязаны передавать явный env. Совместимый вызов без env
+    (включая старые тестовые helpers) получает whitelist base_child_env(), а не
+    полное os.environ: env=None у subprocess был fail-open наследованием всех
+    токенов родительской сессии.
+    """
     stdout = open(stdout_path, "ab") if stdout_path is not None else subprocess.DEVNULL
     stderr = open(stderr_path, "ab") if stderr_path is not None else subprocess.DEVNULL
     resolved = _resolve(list(argv))
+    effective_env = base_child_env() if env is _ENV_UNSET or env is None else env
     kwargs = {
         "cwd": cwd,
         "stdout": stdout,
         "stderr": stderr,
-        "env": env,
+        "env": effective_env,
         "shell": False,
         "start_new_session": sys.platform != "win32",
     }

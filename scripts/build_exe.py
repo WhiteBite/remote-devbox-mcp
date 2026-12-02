@@ -58,6 +58,14 @@ def _pyinstaller(entry: Path, name: str, *, console: bool) -> None:
         "--hidden-import", "rdm.runner.__main__",
         "--hidden-import", "rdm.ui.__main__",
         "--hidden-import", "rdm.gateway.__main__",
+        # host-access — отдельный embedded subcommand (`devbox.exe hostmcp`);
+        # без явного hidden-import PyInstaller не видит диспетчерную ветку.
+        "--hidden-import", "rdm.hostmcp.__main__",
+        # uvicorn/anyio и transport-security импортируются внутри функций host-mcp;
+        # фиксируем их явно, чтобы frozen build не зависел от анализа локальных import.
+        "--hidden-import", "uvicorn",
+        "--hidden-import", "anyio",
+        "--hidden-import", "mcp.server.transport_security",
         # idna импортируется лениво из socket.getaddrinfo — без него LookupError в рантайме
         "--hidden-import", "encodings.idna",
         # sentry_sdk в графе транзитивный и его pyinstaller-хук падает — рантайму не нужен

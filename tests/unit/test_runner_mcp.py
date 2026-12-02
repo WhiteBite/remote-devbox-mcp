@@ -33,7 +33,8 @@ def test_cmd_shim_builds_raw_cmdline_string(monkeypatch, tmp_path):
     monkeypatch.setattr(shutil, "which", lambda _name: fake)
     resolved = main._resolve(["npm", "install", "some package"], tmp_path)
     assert isinstance(resolved, str)
-    assert resolved == 'cmd /c ""C:\\Tools\\npm.cmd" install "some package""'
+    cmd = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "cmd.exe")
+    assert resolved == f'"{cmd}" /c ""C:\\Tools\\npm.cmd" install "some package""'
 
 
 def test_resolve_relative_exe_against_project_cwd(tmp_path, monkeypatch):
@@ -52,9 +53,11 @@ def test_resolve_relative_exe_against_project_cwd(tmp_path, monkeypatch):
 
 def test_shim_cmdline_quotes_only_when_needed():
     main = _main()
-    assert main._shim_cmdline("C:\\t\\npm.cmd", ["plain"]) == 'cmd /c ""C:\\t\\npm.cmd" plain"'
-    assert main._shim_cmdline("C:\\t\\npm.cmd", ["c d"]) == 'cmd /c ""C:\\t\\npm.cmd" "c d""'
-    assert main._shim_cmdline("C:\\t\\npm.cmd", ["a&b"]) == 'cmd /c ""C:\\t\\npm.cmd" "a&b""'
+    cmd = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "cmd.exe")
+    prefix = f'"{cmd}" /c '
+    assert main._shim_cmdline("C:\\t\\npm.cmd", ["plain"]) == prefix + '""C:\\t\\npm.cmd" plain"'
+    assert main._shim_cmdline("C:\\t\\npm.cmd", ["c d"]) == prefix + '""C:\\t\\npm.cmd" "c d""'
+    assert main._shim_cmdline("C:\\t\\npm.cmd", ["a&b"]) == prefix + '""C:\\t\\npm.cmd" "a&b""'
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows cmd shim round-trip")

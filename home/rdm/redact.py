@@ -20,6 +20,10 @@ _TOKEN_SHAPES = (
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    # secrets.token_urlsafe(32) (HOSTMCP/ingress tokens) — 43+ urlsafe chars.
+    # В audit-контексте ложное срабатывание на длинной base64-ish строке лучше,
+    # чем утечка bearer; границы класса символов снижают шум внутри слов.
+    r"|(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{40,}(?![A-Za-z0-9_\-])"
 )
 SECRETISH = re.compile(rf"{_ASSIGNMENT}|{_TOKEN_SHAPES}|^[A-Fa-f0-9]{{32,}}$", re.I)
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}")
