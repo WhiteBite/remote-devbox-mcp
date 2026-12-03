@@ -8,6 +8,7 @@ unmasked; stdout is deliberately not captured or redirected here.
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import threading
 import time
@@ -19,13 +20,25 @@ from rdm import cli, redact
 from rdm.events import sink
 
 _PAYLOAD_CAP_BYTES = 64 * 1024
+_ERROR_CAP_CHARS = 200
+
+_log = logging.getLogger("rdm.ui.control")
+_emit_warned = False
 
 
 def _safe_emit(event: dict) -> None:
+    global _emit_warned
     try:
         sink.emit(event)
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - emission must never kill the action worker
+        if not _emit_warned:
+            _emit_warned = True
+            _log.warning("event sink emit raised; action feedback degraded: %s", exc)
+
+
+def _error_text(exc: BaseException) -> str:
+    """Redacted ``Class: message`` for event payloads, capped, secret-free."""
+    return redact.redact_text(f"{type(exc).__name__}: {exc}")[:_ERROR_CAP_CHARS]
 
 
 def _iso(ts: float) -> str:
@@ -60,14 +73,40 @@ class ActionQueue:
         if not self._lock.acquire(blocking=False):
             return None
         action_id = secrets.token_hex(8)
-        threading.Thread(target=self._run, args=(action_id, fn, args), daemon=True).start()
+        name = getattr(fn, "__name__", "action")
+        started = time.time()
+        # The 'started' record is written synchronously, BEFORE the worker
+        # thread exists: if the process dies right after submit() returns, the
+        # event log still shows the orphaned action and the next boot's
+        # reconcile_open_actions() closes it as 'interrupted' instead of the
+        # action vanishing without a trace.
+        self._current = {"id": action_id, "cmd": name, "startedAt": _iso(started)}
+        _safe_emit({"ts": started, "kind": "action", "job_id": action_id, "tool": name, "status": "started"})
+        thread = threading.Thread(target=self._run, args=(action_id, fn, args), daemon=True)
+        try:
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - a failed start must not deadlock the queue
+            self._current = None
+            _safe_emit(
+                {
+                    "ts": time.time(),
+                    "kind": "action",
+                    "job_id": action_id,
+                    "tool": name,
+                    "status": "finished",
+                    "exit": 1,
+                    "payload": {"error": _error_text(exc)},
+                }
+            )
+            self._lock.release()
+            # The failure is already durably recorded under this id, so return
+            # it rather than the None busy-contract: callers can correlate the
+            # id with the failed action in the event log.
+            return action_id
         return action_id
 
     def _run(self, action_id: str, fn: Callable[..., int | dict[str, Any]], args: tuple[Any, ...]) -> None:
         name = getattr(fn, "__name__", "action")
-        started = time.time()
-        self._current = {"id": action_id, "cmd": name, "startedAt": _iso(started)}
-        _safe_emit({"ts": started, "kind": "action", "job_id": action_id, "tool": name, "status": "started"})
         rc = 1
         payload = None
         try:
@@ -77,6 +116,9 @@ class ActionQueue:
                 payload = _action_payload({k: v for k, v in result.items() if k != "exit"})
             else:
                 rc = int(result)
+        except Exception as exc:  # noqa: BLE001 - worker failures must surface, never die silently
+            rc = 1
+            payload = {"error": _error_text(exc)}
         finally:
             self._current = None
             event: dict[str, Any] = {

@@ -75,3 +75,51 @@ def test_emit_persists_permission_id_and_job_id(tmp_path, monkeypatch):
     obj = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
     assert obj["permission_id"] == "perm-4"
     assert obj["job_id"] == "job-1"
+
+
+def test_emit_disk_failure_marks_degraded_and_keeps_memory_copy(tmp_path, monkeypatch):
+    _events_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(sink, "_degraded", False)
+    monkeypatch.setattr(sink, "_warned", False)
+
+    def exploding_append(path, text):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(access_log, "append_text", exploding_append)
+
+    # must not raise, even though the disk write dies
+    sink.emit({"kind": "http", "session": "s-degraded", "port": 8787})
+
+    assert sink.degraded() is True
+    fallback = sink.fallback_events()
+    assert fallback[-1]["session"] == "s-degraded"
+
+
+def test_emit_disk_failure_warns_once_per_process(tmp_path, monkeypatch, caplog):
+    _events_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(sink, "_degraded", False)
+    monkeypatch.setattr(sink, "_warned", False)
+
+    def exploding_append(path, text):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(access_log, "append_text", exploding_append)
+
+    with caplog.at_level("WARNING", logger="rdm.events.sink"):
+        sink.emit({"kind": "http", "session": "s1"})
+        sink.emit({"kind": "http", "session": "s2"})
+
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "degraded" in warnings[0].getMessage()
+
+
+def test_emit_healthy_disk_write_is_not_degraded(tmp_path, monkeypatch):
+    _events_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(sink, "_degraded", False)
+    monkeypatch.setattr(sink, "_warned", False)
+
+    sink.emit({"kind": "http", "session": "s-healthy"})
+
+    assert sink.degraded() is False
+    assert sink.fallback_events()[-1]["session"] == "s-healthy"

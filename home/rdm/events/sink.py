@@ -12,7 +12,9 @@ Best-effort: OS and encode errors are swallowed, never raised into the proxy.
 
 from __future__ import annotations
 
+import collections
 import json
+import logging
 import os
 import pathlib
 import tempfile
@@ -21,6 +23,27 @@ from typing import Any
 
 from rdm.proxy import access_log
 from rdm.redact import redact_text
+
+_log = logging.getLogger("rdm.events.sink")
+
+# In-memory fallback ring: every emitted event lands here before the disk
+# write is attempted, so a dead/full/unwritable events file never erases the
+# feedback trail entirely.  ``degraded()`` flips True on the first disk
+# failure and stays latched for the process lifetime; callers surface it as
+# ``eventsDegraded`` so the UI can warn instead of silently showing nothing.
+_FALLBACK: collections.deque[dict[str, Any]] = collections.deque(maxlen=200)
+_degraded = False
+_warned = False
+
+
+def degraded() -> bool:
+    """True once any disk write of the event log has failed in this process."""
+    return _degraded
+
+
+def fallback_events() -> list[dict[str, Any]]:
+    """Recent events held in memory, oldest first (survives disk failure)."""
+    return list(_FALLBACK)
 
 _FIELDS = frozenset(
     (
@@ -55,6 +78,7 @@ def default_events_path() -> pathlib.Path:
 
 
 def emit(event: dict[str, Any]) -> None:
+    global _degraded, _warned
     event.setdefault("ts", time.time())
     try:
         clean = {
@@ -62,9 +86,16 @@ def emit(event: dict[str, Any]) -> None:
             for key, value in event.items()
             if key in _FIELDS
         }
-        access_log.append_text(default_events_path(), json.dumps(clean, ensure_ascii=False) + "\n")
     except (OSError, UnicodeError):
-        pass
+        return
+    _FALLBACK.append(clean)
+    try:
+        access_log.append_text(default_events_path(), json.dumps(clean, ensure_ascii=False) + "\n")
+    except (OSError, UnicodeError) as exc:
+        _degraded = True
+        if not _warned:
+            _warned = True
+            _log.warning("event log disk write failed; events degraded to memory-only: %s", exc)
 
 
 def cleanup(days: int = access_log.RETENTION_DAYS) -> list[str]:

@@ -11,6 +11,7 @@ stays clean.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -28,8 +29,11 @@ _HOME_DIR = _REPO_ROOT / "home"
 if _HOME_DIR.is_dir() and str(_HOME_DIR) not in sys.path:
     sys.path.insert(0, str(_HOME_DIR))
 
+_log = logging.getLogger("stitch_devbox.service")
+
 _rd: Any = None
 _queue: Any = None
+_reconcile_error: str | None = None
 _host_capabilities: frozenset[str] = frozenset()
 
 _REAL_ENV_KEYS = ("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP")
@@ -862,13 +866,26 @@ def _queue_submit(fn_name: str, *args: Any, payload_key: str = "") -> dict[str, 
     def _runner() -> int | dict[str, Any]:
         # cli entry points print human output; keep the RPC stdout clean.
         buffer = io.StringIO()
+        rc = 1
+        error: BaseException | None = None
         try:
             with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
                 rc = int(fn(*args))
+        except Exception as exc:  # noqa: BLE001 - re-raised or folded into the payload below
+            error = exc
         finally:
             # actions mutate host state; the TTL caches must not keep serving
             # pre-action vitals to the poll loop after the action is done.
             rdm.ui.api.invalidate_status_cache()
+        if error is not None:
+            if not payload_key:
+                # no output channel: let the queue worker record the failure
+                raise error
+            # keep whatever stdout/stderr was captured before the crash next
+            # to a redacted error summary, so the Actions table shows why the
+            # command died instead of a bare exit:1.
+            detail = f"{type(error).__name__}: {error}"[:200]
+            return {"exit": 1, payload_key: buffer.getvalue(), "error": detail}
         if not payload_key:
             return rc
         return {"exit": rc, payload_key: buffer.getvalue()}
@@ -915,18 +932,42 @@ def action_status() -> dict[str, Any]:
         current = _queue.current()
         if current is not None:
             payload["current"] = current
+    try:
+        from rdm.events import sink as event_sink  # noqa: PLC0415
+
+        if event_sink.degraded():
+            payload["eventsDegraded"] = True
+    except Exception:  # noqa: BLE001 - degradation reporting must not break status
+        pass
+    if _reconcile_error is not None:
+        payload["reconcileError"] = _reconcile_error
     return payload
 
 
 def reconcile_actions() -> dict[str, Any]:
+    global _reconcile_error
     try:
         _rdm()
         from rdm.ui import control  # noqa: PLC0415
 
         interrupted = control.reconcile_open_actions()
-    except Exception:  # noqa: BLE001 - reconcile must not break plugin init
+    except Exception as exc:  # noqa: BLE001 - reconcile must not break plugin init
         interrupted = 0
-    return {"interrupted": interrupted}
+        detail = f"{type(exc).__name__}: {exc}"[:200]
+        try:
+            from rdm.redact import redact_text  # noqa: PLC0415
+
+            detail = redact_text(detail)
+        except Exception:  # noqa: BLE001 - redaction is best-effort here
+            pass
+        _reconcile_error = detail
+        _log.warning("action reconciliation failed: %s", detail)
+    else:
+        _reconcile_error = None
+    result: dict[str, Any] = {"interrupted": interrupted}
+    if _reconcile_error is not None:
+        result["reconcileError"] = _reconcile_error
+    return result
 
 
 def stack_start(name: str = "", preview: bool = False) -> dict[str, Any]:

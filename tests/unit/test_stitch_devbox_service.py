@@ -1197,3 +1197,108 @@ def test_gateway_block_counts_calls_and_errors(monkeypatch, tmp_path):
 
     assert block["calls"] == 3
     assert block["errors"] == 1
+
+
+def test_action_status_reports_events_degraded(monkeypatch, tmp_path):
+    monkeypatch.setattr(service, "_queue", None)
+    monkeypatch.setenv("RDM_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    service._rdm()
+    from rdm.events import sink as event_sink
+
+    monkeypatch.setattr(event_sink, "_degraded", True)
+
+    status = service.action_status()
+
+    assert status["eventsDegraded"] is True
+
+
+def test_action_status_omits_events_degraded_when_healthy(monkeypatch, tmp_path):
+    monkeypatch.setattr(service, "_queue", None)
+    monkeypatch.setenv("RDM_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    service._rdm()
+    from rdm.events import sink as event_sink
+
+    monkeypatch.setattr(event_sink, "_degraded", False)
+
+    status = service.action_status()
+
+    assert "eventsDegraded" not in status
+
+
+def test_reconcile_actions_surfaces_error_and_logs(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(service, "_reconcile_error", None)
+    monkeypatch.setenv("RDM_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    service._rdm()
+    from rdm.ui import control
+
+    def exploding_reconcile() -> int:
+        raise RuntimeError("events file corrupted")
+
+    monkeypatch.setattr(control, "reconcile_open_actions", exploding_reconcile)
+
+    with caplog.at_level("WARNING", logger="stitch_devbox.service"):
+        result = service.reconcile_actions()
+
+    assert result["interrupted"] == 0
+    assert "RuntimeError" in result["reconcileError"]
+    assert "events file corrupted" in result["reconcileError"]
+    assert any("reconciliation failed" in record.getMessage() for record in caplog.records)
+
+    # and the failure surfaces on the status channel too
+    status = service.action_status()
+    assert status["reconcileError"] == result["reconcileError"]
+
+
+def test_reconcile_actions_clears_error_after_success(monkeypatch, tmp_path):
+    monkeypatch.setattr(service, "_reconcile_error", None)
+    monkeypatch.setenv("RDM_EVENTS_PATH", str(tmp_path / "events.jsonl"))
+    service._rdm()
+    from rdm.ui import control
+
+    monkeypatch.setattr(control, "reconcile_open_actions", lambda: 0)
+
+    result = service.reconcile_actions()
+
+    assert result == {"interrupted": 0}
+    assert "reconcileError" not in service.action_status()
+
+
+def test_runner_preserves_captured_output_when_callable_raises(monkeypatch, tmp_path):
+    monkeypatch.setattr(service, "_queue", None)
+    events_path = tmp_path / "events.jsonl"
+    monkeypatch.setenv("RDM_EVENTS_PATH", str(events_path))
+    rdm = service._rdm()
+    monkeypatch.setattr(rdm.ui.api, "invalidate_status_cache", lambda: None)
+
+    def exploding_start(name, preview) -> int:
+        print("partial compose output before death")
+        raise RuntimeError("compose exploded mid-start")
+
+    monkeypatch.setattr(rdm.cli, "_start", exploding_start)
+
+    accepted = service.stack_start("prof")
+    assert accepted["accepted"] is True
+
+    deadline = time.time() + 5
+    finished = None
+    while time.time() < deadline:
+        if events_path.exists():
+            rows = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+            done = [row for row in rows if row.get("status") == "finished"]
+            if done:
+                finished = done[-1]
+                break
+        time.sleep(0.02)
+
+    assert finished is not None, "finished event never written"
+    assert finished["exit"] == 1
+    payload = finished["payload"]
+    assert "partial compose output before death" in payload["output"]
+    assert "RuntimeError" in payload["error"]
+    assert "compose exploded mid-start" in payload["error"]
+
+    # the action row visible to the cockpit carries the same detail
+    recent = service.action_status()["recent"]
+    row = [r for r in recent if r["id"] == accepted["actionId"]][-1]
+    assert row["status"] == "finished"
+    assert "compose exploded mid-start" in row["payload"]["error"]
