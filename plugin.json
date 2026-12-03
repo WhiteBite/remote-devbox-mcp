@@ -324,8 +324,7 @@
         "description": {
           "ru": "Текущий тир host-access активного профиля (off/diag/admin) и живость процессов host-mcp.",
           "en": "Current host-access tier of the active profile (off/diag/admin) and host-mcp process liveness."
-        },
-        "params": []
+        }
       },
       {
         "name": "host_access_kill",
@@ -345,8 +344,7 @@
         "description": {
           "ru": "Перезапуск включённого host-mcp (kill процессов; watchdog/use поднимает заново). При host_access=off отклоняется fail-closed.",
           "en": "Restart the enabled host-mcp (kills processes; watchdog/use brings it back). Rejected fail-closed when host_access=off."
-        },
-        "params": []
+        }
       },
       {
         "name": "host_access_disable",
@@ -359,8 +357,7 @@
         "description": {
           "ru": "Kill-switch: host_access=off в профиле, остановка процессов host-mcp, ротация HOSTMCP_TOKEN. Watchdog поверхность не воскресит.",
           "en": "Kill-switch: host_access=off in the profile, host-mcp processes stopped, HOSTMCP_TOKEN rotated. The watchdog will not resurrect the surface."
-        },
-        "params": []
+        }
       },
       {
         "name": "host_access_enable",
@@ -374,9 +371,8 @@
           "ru": "Включить host-access тир diag (read-only диагностика ПК) или admin (мутации winget/службы/очистка). admin требует confirm=true. Пишет профиль и применяет use.",
           "en": "Enable host-access tier diag (read-only PC diagnostics) or admin (winget/service/cleanup mutations). admin requires confirm=true. Writes the profile and applies use."
         },
-        "params": [
-          {
-            "name": "tier",
+        "params": {
+          "tier": {
             "type": "string",
             "required": true,
             "enum": [
@@ -389,8 +385,7 @@
               "en": "Target tier: diag read-only, admin mutations (needs confirm), off equals disable."
             }
           },
-          {
-            "name": "confirm",
+          "confirm": {
             "type": "boolean",
             "required": false,
             "default": false,
@@ -399,7 +394,7 @@
               "en": "Must be true for the admin tier: the operator confirms installer execution, UAC and blast radius."
             }
           }
-        ]
+        }
       },
       {
         "name": "stop_host",
