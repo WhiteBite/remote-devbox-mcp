@@ -135,7 +135,8 @@ def _escape_task_close(text: str) -> str:
     return text.replace("</task>", "<\\/task>")
 
 
-def _bootstrap(runner_port: int | None) -> str:
+def _bootstrap(runner_port: int | None, mcp_url: str = "<INGRESS>/p/8787/mcp",
+               mcp_token: str = "<BRIDGE_TOKEN>") -> str:
     confs = (
         "оба конфига (~/.remote-devbox-mcp.conf и ~/.mcp-runner.conf)"
         if runner_port
@@ -147,8 +148,8 @@ def _bootstrap(runner_port: int | None) -> str:
         f"git clone --depth 1 {_REPO_URL} devbox",
         "cd devbox/arena && chmod +x mcp     # после каждого снапшота песочницы бит слетает",
         "cat > ~/.remote-devbox-mcp.conf <<EOF",
-        "MCP_URL=<INGRESS>/p/8787/mcp",
-        "MCP_TOKEN=<BRIDGE_TOKEN>",
+        f"MCP_URL={mcp_url}",
+        f"MCP_TOKEN={mcp_token}",
         "MCP_TIMEOUT=300",
         "EOF",
         f"./mcp check        # PASS: opencode-mcp-bridge и {len(_BRIDGE_TOOLS)} тулов"
@@ -426,7 +427,11 @@ def compose_prompt(
             )
         sections = [
             _PREAMBLE,
-            _bootstrap(runner_port),
+            _bootstrap(
+                runner_port,
+                mcp_url=f"{ingress_url}/p/8787/mcp" if full else "<INGRESS>/p/8787/mcp",
+                mcp_token=env_map.get("MCP_BEARER_TOKEN", "") if full else "<BRIDGE_TOKEN>",
+            ),
             "\n".join(_DOCS),
             _accesses(
                 env_map, ingress_url, full, preview_url, runner_port, self_authed_ports,

@@ -201,6 +201,21 @@ def test_agent_prompt_bootstrap_fence_verbatim(monkeypatch, tmp_path):
         assert line in fence
 
 
+def test_agent_prompt_bootstrap_substitutes_real_values_in_full_mode(monkeypatch, tmp_path):
+    _fixture_env(monkeypatch, tmp_path)
+
+    masked = service.agent_prompt()["prompt"]
+    full = service.agent_prompt(reveal=True)["prompt"]
+
+    assert "MCP_URL=<INGRESS>/p/8787/mcp" in masked
+    assert "MCP_TOKEN=<BRIDGE_TOKEN>" in masked
+    assert "MCP_URL=<INGRESS>" not in full
+    assert "MCP_TOKEN=<BRIDGE_TOKEN>" not in full
+    assert "MCP_URL=https://" in full
+    import re
+    assert re.search(r"MCP_TOKEN=[0-9a-f]{32,}", full), "full bootstrap must carry the real token"
+
+
 def test_agent_prompt_conf_copy_plural_with_runner(monkeypatch, tmp_path):
     _fixture_env(monkeypatch, tmp_path)
 
