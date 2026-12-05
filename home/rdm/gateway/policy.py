@@ -50,8 +50,9 @@ def check_call(
     tool_allow: Iterable[str] | None,
     args: Mapping[str, object] | None = None,
     project_dir: str | None = None,
+    trusted: bool = False,
 ) -> tuple[bool, str]:
-    if server in DEFAULT_DENY_SERVERS:
+    if server in DEFAULT_DENY_SERVERS and not trusted:
         return False, "default-deny"
     if tool in META_TOOL_DENY:
         return False, "meta-tool-deny"

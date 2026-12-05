@@ -23,21 +23,28 @@ _ENV_FILE = freeze.app_dir() / ".env"
 
 
 class SessionPolicy:
-    __slots__ = ("allowlists", "project_dir")
+    __slots__ = ("allowlists", "project_dir", "trusted")
 
     def __init__(
         self,
         allowlists: Mapping[str, frozenset[str]] | None = None,
         project_dir: str | None = None,
+        trusted: Iterable[str] | None = None,
     ) -> None:
         self.allowlists: Mapping[str, frozenset[str]] = dict(allowlists or {})
         self.project_dir = project_dir
+        self.trusted: frozenset[str] = frozenset(trusted or ())
 
     def check_call(
         self, server: str, tool: str, args: Mapping[str, Any] | None
     ) -> tuple[bool, str]:
         return policy.check_call(
-            server, tool, self.allowlists.get(server), args, self.project_dir
+            server,
+            tool,
+            self.allowlists.get(server),
+            args,
+            self.project_dir,
+            trusted=server in self.trusted,
         )
 
 
@@ -306,9 +313,15 @@ class SessionManager:
                 if profile is not None
                 else {}
             )
+            trusted = (
+                [m.name for m in profile.exposed_mcps if getattr(m, "trust", False)]
+                if profile is not None
+                else []
+            )
             self._policy = SessionPolicy(
                 allowlists=allowlists,
                 project_dir=profile.project_dir if profile is not None else None,
+                trusted=trusted,
             )
 
     def _spawn_children(

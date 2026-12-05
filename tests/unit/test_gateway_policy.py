@@ -33,6 +33,27 @@ def test_check_call_default_deny_server(server):
     assert policy.check_call(server, "search", ALLOW) == (False, "default-deny")
 
 
+@pytest.mark.parametrize("server", sorted(DEFAULT_DENY_SERVERS))
+def test_check_call_trusted_bypasses_default_deny(server):
+    assert policy.check_call(server, "search", ALLOW, trusted=True) == (True, "ok")
+
+
+def test_check_call_trusted_still_enforces_allowlist_and_meta_tools():
+    assert policy.check_call("ssh", "not_listed", ALLOW, trusted=True) == (False, "tool-not-allowed")
+    assert policy.check_call("ssh", "search", (), trusted=True) == (False, "empty-allowlist")
+    meta = sorted(META_TOOL_DENY)[0]
+    assert policy.check_call("ssh", meta, (*META_TOOL_DENY, "search"), trusted=True) == (False, "meta-tool-deny")
+
+
+def test_session_policy_threads_trusted_servers():
+    from rdm.gateway.sessions import SessionPolicy
+
+    session_policy = SessionPolicy(allowlists={"ssh": frozenset(ALLOW)}, trusted=["ssh"])
+    assert session_policy.check_call("ssh", "search", None) == (True, "ok")
+    untrusted = SessionPolicy(allowlists={"ssh": frozenset(ALLOW)})
+    assert untrusted.check_call("ssh", "search", None) == (False, "default-deny")
+
+
 @pytest.mark.parametrize(
     "project_path",
     [

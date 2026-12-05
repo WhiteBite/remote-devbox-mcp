@@ -116,6 +116,9 @@ class ExposedMcp:
     name: str = ""
     mode: str = "readonly"
     tool_allow: tuple[str, ...] = ()
+    # осознанный opt-in для default-deny серверов (ssh/lgm/stitch-manager/playwright):
+    # пользователь явно принимает риск экспорта этого сервера внешнему агенту
+    trust: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +190,7 @@ _RUNNER_KEYS = {
 _SETUP_KEYS = {"cmd": "cmd", "marker": "marker", "required": "required"}
 _SCRIPT_KEYS = {"name": "name", "cmd": "cmd", "description": "description"}
 _ARGSPEC_KEYS = {"type": "type", "position": "position", "allowdash": "allow_dash"}
-_EXPOSED_KEYS = {"name": "name", "mode": "mode", "toolallow": "tool_allow"}
+_EXPOSED_KEYS = {"name": "name", "mode": "mode", "toolallow": "tool_allow", "trust": "trust"}
 
 _MOUNT_RE = re.compile(r"[A-Za-z0-9._\-/]+")
 _TOOLCHAIN_RE = re.compile(r"[A-Za-z0-9._:\-+ ]*")
@@ -321,6 +324,7 @@ def _exposed(raw: object) -> ExposedMcp:
         name=_str(values, "name"),
         mode=_str(values, "mode", "readonly"),
         tool_allow=tuple(str(item) for item in _seq(values, "tool_allow")),
+        trust=_bool(values, "trust"),
     )
 
 
@@ -357,9 +361,22 @@ def load(path: str | os.PathLike[str]) -> Profile:
 
 def write_raw(path: str | os.PathLike[str], data: dict) -> None:
     values = _fields(data, _TOP_KEYS, "profile")
-    problems = [problem for problem in validate(_build(values)) if not problem.startswith("WARN")]
+    profile = _build(values)
+    problems = [problem for problem in validate(profile) if not problem.startswith("WARN")]
     if problems:
         raise ValueError("; ".join(problems))
+    pending_snapshot = None
+    if profile.exposed_mcps:
+        # fail-closed: экспозиция, которую нельзя снять в snapshot (сервер отсутствует
+        # в конфиге opencode, битая команда), не сохраняется вовсе — иначе шлюз
+        # потом отказывается стартовать молча и сохранение "уходит в никуда".
+        # отложенный импорт: gateway.snapshot импортирует profiles на уровне модуля
+        from rdm.gateway import snapshot as gateway_snapshot
+
+        try:
+            pending_snapshot = gateway_snapshot.build(profile)
+        except gateway_snapshot.GatewaySnapshotError as error:
+            raise ValueError(f"exposed_mcps: {error}") from error
     target = Path(path)
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
@@ -370,6 +387,8 @@ def write_raw(path: str | os.PathLike[str], data: dict) -> None:
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
+    if pending_snapshot is not None:
+        gateway_snapshot.save(pending_snapshot, gateway_snapshot.snapshot_path(path))
 
 
 def validate(profile: Profile) -> list[str]:
@@ -455,8 +474,11 @@ def validate(profile: Profile) -> list[str]:
             problems.append(f"R38: ExposedMcp[{i}]: tool_allow: только непустые строки")
         if len(mcp.tool_allow) != len(set(mcp.tool_allow)):
             problems.append(f"R38: ExposedMcp[{i}]: tool_allow: дубликаты")
-        if mcp.name in DEFAULT_DENY_SERVERS:
-            problems.append(f"R40: ExposedMcp[{i}]: сервер {mcp.name} не подлежит экспорту")
+        if mcp.name in DEFAULT_DENY_SERVERS and not mcp.trust:
+            problems.append(
+                f"R40: ExposedMcp[{i}]: сервер {mcp.name} не подлежит экспорту"
+                " (осознанное исключение — trust: true)"
+            )
     if len(exposed_names) != len(set(exposed_names)):
         problems.append("R39: дубликат имени в ExposedMcps")
     exposed_set = set(exposed_names)

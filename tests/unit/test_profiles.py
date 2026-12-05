@@ -358,11 +358,81 @@ def test_validate_default_deny_not_bypassed_by_readonly_mode_or_tool_allow(tmp_p
     assert any(problem.startswith("R40") for problem in problems)
 
 
+def test_validate_default_deny_allowed_with_explicit_trust(tmp_path):
+    for name in DEFAULT_DENY_SERVERS:
+        problems = profiles.validate(_valid(tmp_path, exposed_mcps=(_exposed(name=name, trust=True),)))
+        assert not any(problem.startswith("R40") for problem in problems), name
+
+
+def test_validate_trust_does_not_override_egress_secret_mixing(tmp_path):
+    problems = profiles.validate(
+        _valid(
+            tmp_path,
+            exposed_mcps=(
+                _exposed(name="websearch"),
+                _exposed(name="ssh", trust=True),
+            ),
+        )
+    )
+
+    assert any(problem.startswith("R41") for problem in problems)
+
+
 def test_validate_default_deny_case_variant_rejected_by_name_regex(tmp_path):
     problems = profiles.validate(_valid(tmp_path, exposed_mcps=(_exposed(name="Stitch-Manager"),)))
 
     assert any(problem.startswith("R36") for problem in problems)
     assert not any(problem.startswith("R40") for problem in problems)
+
+
+def test_write_raw_regenerates_gateway_snapshot(tmp_path, monkeypatch):
+    import json as jsonlib
+
+    from rdm.gateway import snapshot as gateway_snapshot
+
+    config = tmp_path / "opencode.json"
+    config.write_text(
+        jsonlib.dumps({"mcp": {"websearch": {"type": "local", "command": ["python", "srv.py"]}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gateway_snapshot, "_layer_paths", lambda profile, global_config=None: (config,))
+    target = tmp_path / "proj.json"
+    data = {
+        "project_dir": str(tmp_path),
+        "toolchain": "python",
+        "git_name": "x",
+        "git_email": "x@y.z",
+        "mode": "docker",
+        "exposed_mcps": [{"name": "websearch", "mode": "full", "tool_allow": ["search"]}],
+    }
+    profiles.write_raw(target, data)
+
+    assert gateway_snapshot.snapshot_path(target).exists()
+    loaded = gateway_snapshot.load(gateway_snapshot.snapshot_path(target))
+    assert [name for name, _ in loaded.servers] == ["websearch"]
+
+
+def test_write_raw_rejects_exposure_missing_in_config(tmp_path, monkeypatch):
+    import json as jsonlib
+
+    from rdm.gateway import snapshot as gateway_snapshot
+
+    config = tmp_path / "opencode.json"
+    config.write_text(jsonlib.dumps({"mcp": {}}), encoding="utf-8")
+    monkeypatch.setattr(gateway_snapshot, "_layer_paths", lambda profile, global_config=None: (config,))
+    target = tmp_path / "proj.json"
+    data = {
+        "project_dir": str(tmp_path),
+        "toolchain": "python",
+        "git_name": "x",
+        "git_email": "x@y.z",
+        "mode": "docker",
+        "exposed_mcps": [{"name": "websearch", "mode": "full", "tool_allow": ["search"]}],
+    }
+    with pytest.raises(ValueError, match="exposed_mcps"):
+        profiles.write_raw(target, data)
+
+    assert not target.exists()
 
 
 def test_gateway_data_tables_locked():
