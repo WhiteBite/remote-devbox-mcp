@@ -31,7 +31,23 @@ _spawned: set[int] = set()
 
 
 def tempdir() -> pathlib.Path:
-    return pathlib.Path(tempfile.gettempdir())
+    """Машинно-глобальный temp для состояния rdm.
+
+    Песочница plugin-host'а scoped'ит TEMP/TMP per-plugin, а pid-файлы и
+    watchdog-lock — машинно-глобальная инфраструктура: раздвоение вселенных
+    tempdir порождает парные watchdog'и, которые вечно убивают сервисы друг
+    друга через общие порты. Внутри scoped-окружения (маркер sidecar-env)
+    выводим настоящий пользовательский temp из USERPROFILE — его plugin
+    восстанавливает в реальное значение. Вне песочницы поведение не меняется.
+    """
+    t = pathlib.Path(tempfile.gettempdir())
+    if sys.platform != "win32" or "sidecar-env" not in os.path.normcase(str(t)):
+        return t
+    profile = os.environ.get("USERPROFILE", "")
+    if not profile or "sidecar-env" in os.path.normcase(profile):
+        return t
+    candidate = pathlib.Path(profile) / "AppData" / "Local" / "Temp"
+    return candidate if candidate.is_dir() else t
 
 
 def _netstat_parse(text: str, port: int) -> int | None:

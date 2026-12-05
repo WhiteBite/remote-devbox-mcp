@@ -250,3 +250,37 @@ def test_action_lock_excludes_other_process(tmp_path):
         proc.stdin.close()
     with hostos.action_lock(path, timeout=10.0):
         pass
+
+def test_tempdir_unscopes_sandboxed_temp(monkeypatch, tmp_path):
+    """Plugin-host sandbox scoped TEMP must not split the rdm state universe."""
+    profile = tmp_path / "user"
+    real_temp = profile / "AppData" / "Local" / "Temp"
+    scoped = real_temp / "sidecar-env" / "plugin_x" / "tmp"
+    scoped.mkdir(parents=True)
+    monkeypatch.setenv("TEMP", str(scoped))
+    monkeypatch.setenv("TMP", str(scoped))
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.setattr(hostos.tempfile, "tempdir", None)
+    if hostos.sys.platform == "win32":
+        assert hostos.tempdir() == real_temp
+
+
+def test_tempdir_real_temp_untouched(monkeypatch, tmp_path):
+    """Outside the sandbox tempdir() passes the env value through."""
+    plain = tmp_path / "plain-temp"
+    plain.mkdir()
+    monkeypatch.setenv("TEMP", str(plain))
+    monkeypatch.setenv("TMP", str(plain))
+    monkeypatch.setattr(hostos.tempfile, "tempdir", None)
+    assert hostos.tempdir() == plain
+
+
+def test_tempdir_scoped_userprofile_falls_back(monkeypatch, tmp_path):
+    """Scoped USERPROFILE means we cannot recover the real temp: keep scoped."""
+    scoped = tmp_path / "sidecar-env" / "plugin_x" / "tmp"
+    scoped.mkdir(parents=True)
+    monkeypatch.setenv("TEMP", str(scoped))
+    monkeypatch.setenv("TMP", str(scoped))
+    monkeypatch.setenv("USERPROFILE", str(scoped.parent))
+    monkeypatch.setattr(hostos.tempfile, "tempdir", None)
+    assert hostos.tempdir() == scoped
