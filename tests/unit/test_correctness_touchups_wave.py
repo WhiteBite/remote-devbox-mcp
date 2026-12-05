@@ -376,6 +376,8 @@ def test_probe_http_malformed_url_returns_failure() -> None:
 
 def test_watchdog_single_instance_lock_contended(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(procman, "watchdog_pids_path", lambda: tmp_path / "wd" / "pids.txt")
+    # scan машинно-глобален: без изоляции тест находит production-watchdog
+    monkeypatch.setattr(watchdog, "_scan_sibling_watchdog", lambda: None)
     lock_path = tmp_path / "wd" / "watchdog-instance.lock"
     lock_path.parent.mkdir(parents=True)
     log_path = tmp_path / "watchdog.log"

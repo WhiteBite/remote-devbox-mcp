@@ -190,6 +190,39 @@ def _reconcile_host_access_off(active: str, log_path: pathlib.Path) -> None:
         _log(log_path, f"host_access=off reconcile: retired {retired or '∅'} stray {stray or '∅'}")
 
 
+def _is_watchdog_cmdline(cmdline: list[str]) -> bool:
+    """Строгая форма watchdog-команды: `<python> devbox.py watch` либо
+    frozen `devbox.exe watch`. Свободный маркер " watch" ловил бы чужие
+    `npm run watch`/`cargo watch` на той же машине — и watchdog отказывался
+    бы стартовать, пока жив чужой процесс."""
+    if len(cmdline) < 2 or cmdline[-1] != "watch":
+        return False
+    program = cmdline[-2].replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    return program in ("devbox.py", "devbox.exe", "devbox")
+
+
+def _scan_sibling_watchdog() -> int | None:
+    """Pid живого чужого watchdog'а по маркеру в cmdline, либо None.
+
+    Собственный pid исключается; лончеры и родители маркера не несут,
+    поэтому специально не фильтруются. psutil может отсутствовать — тогда
+    честно отвечаем «не знаем» и полагаемся на pidfile-протокол.
+    """
+    if hostos.psutil is None:
+        return None
+    me = os.getpid()
+    for proc in hostos.psutil.process_iter(["cmdline"]):
+        if proc.pid == me:
+            continue
+        try:
+            cmdline = proc.info.get("cmdline") or []
+        except (hostos.psutil.NoSuchProcess, hostos.psutil.AccessDenied):
+            continue
+        if _is_watchdog_cmdline(cmdline):
+            return proc.pid
+    return None
+
+
 def _acquire_single_instance(log_path: pathlib.Path) -> bool:
     path = procman.watchdog_pids_path()
     # check-then-write без блокировки проигрывал гонку двум одновременно
@@ -208,6 +241,16 @@ def _acquire_single_instance(log_path: pathlib.Path) -> bool:
                     _log(log_path, f"watchdog already running (pid {pid})")
                     print(f"watchdog уже запущен (pid {pid}); выходим")
                     return False
+            # Pidfile-протокол проигрывает гонку двух одновременных спавнов:
+            # venv-лончер завершается до проверки sibling'а, и owned() по
+            # записи даёт False обоим конкурентам. Живой процесс с маркером
+            # в cmdline — факт, который не зависит от того, кто и когда
+            # успел записать pidfile.
+            sibling = _scan_sibling_watchdog()
+            if sibling is not None:
+                _log(log_path, f"watchdog already running (pid {sibling}, scan)")
+                print(f"watchdog уже запущен (pid {sibling}); выходим")
+                return False
             path.parent.mkdir(parents=True, exist_ok=True)
             procman._write_entries(
                 path, [(os.getpid(), hostos.create_time(os.getpid()), procman._WATCHDOG_MARKER)]

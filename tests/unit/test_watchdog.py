@@ -8,6 +8,8 @@ import tempfile
 
 from rdm import docker, hostos, procman, watchdog
 
+_REAL_SCAN = watchdog._scan_sibling_watchdog
+
 _SLEEP_60 = "import time; time.sleep(60)"
 
 
@@ -38,6 +40,7 @@ def _wire(monkeypatch, tmp_path, dead=False, ingress_up=True, ps="rdm-toolbox he
     monkeypatch.setattr(
         watchdog.hostos, "owned", lambda pid, *a, **k: calls["owned"].get(pid, False)
     )
+    monkeypatch.setattr(watchdog, "_scan_sibling_watchdog", lambda: None)
     return calls
 
 
@@ -353,3 +356,53 @@ def test_watchdog_rereads_profile_inside_restart_lock_and_cannot_resurrect_hostm
 
     assert seen_profiles == ["off"]
     assert calls["retire_hostmcp"] or calls["stray_hostmcp"]
+def test_scan_sibling_watchdog_matches_marker(monkeypatch):
+    class _Proc:
+        def __init__(self, pid, cmdline):
+            self.pid = pid
+            self.info = {"cmdline": cmdline}
+
+    fake = [
+        _Proc(100, ["python.exe", "C:/x/devbox.py", "watch"]),
+        _Proc(101, ["python.exe", "-c", "print(1)"]),
+        _Proc(102, None),
+    ]
+    monkeypatch.setattr(hostos.psutil, "process_iter", lambda attrs: iter(fake))
+    assert _REAL_SCAN() == 100
+
+
+def test_scan_sibling_watchdog_ignores_self(monkeypatch):
+    class _Proc:
+        def __init__(self, pid, cmdline):
+            self.pid = pid
+            self.info = {"cmdline": cmdline}
+
+    fake = [_Proc(os.getpid(), ["python.exe", "devbox.py", "watch"])]
+    monkeypatch.setattr(hostos.psutil, "process_iter", lambda attrs: iter(fake))
+    assert _REAL_SCAN() is None
+
+
+def test_watchdog_guard_exits_on_scan_hit_with_dead_pidfile(monkeypatch, tmp_path, capsys):
+    """Гонка двойного спавна: pidfile пуст/мертв (venv-лончер завершился),
+    но живой sibling находится сканом cmdline."""
+    calls = _wire(monkeypatch, tmp_path)
+    monkeypatch.setattr(watchdog, "_scan_sibling_watchdog", lambda: 424242)
+    watchdog.run(_env(), iterations=1, prober=lambda url, token, timeout=10.0: 200)
+    assert "уже запущен" in capsys.readouterr().out
+    assert calls["compose"] == []
+
+
+def test_scan_sibling_watchdog_ignores_npm_run_watch(monkeypatch):
+    """Регрессия ложного срабатывания: `npm run watch` — не watchdog."""
+
+    class _Proc:
+        def __init__(self, pid, cmdline):
+            self.pid = pid
+            self.info = {"cmdline": cmdline}
+
+    fake = [
+        _Proc(100, ["node.exe", "C:/x/npm", "run", "watch"]),
+        _Proc(101, ["cargo.exe", "watch"]),
+    ]
+    monkeypatch.setattr(hostos.psutil, "process_iter", lambda attrs: iter(fake))
+    assert _REAL_SCAN() is None

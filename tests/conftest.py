@@ -25,3 +25,11 @@ def _reap_spawned_children():
         psutil.wait_procs(children, timeout=5)
     except psutil.Error:
         return
+@pytest.fixture(autouse=True)
+def _isolate_watchdog_scan(monkeypatch):
+    """Scan машинно-глобален: без изоляции тесты находят production-watchdog
+    на dev-машине. Тесты самой логики скана перекрывают stub своим моком."""
+    from rdm import watchdog
+
+    monkeypatch.setattr(watchdog, "_scan_sibling_watchdog", lambda: None)
+    yield
