@@ -241,6 +241,33 @@ def test_host_bin_prefers_cmd_on_windows(monkeypatch) -> None:
     assert runtime._host_bin("npm") == "D:\nodejs\npm"
 
 
+def test_host_bin_registry_fallback_when_sandboxed(monkeypatch, tmp_path) -> None:
+    """Sandboxed plugin jobs get a stripped PATH (python+system only); without
+    the registry fallback a host-runtime restart cannot find git/npm even on a
+    machine that has them — this was the live stack_start failure."""
+    fake_bin = tmp_path / "nodejs"
+    fake_bin.mkdir()
+    npm_cmd = fake_bin / "npm.cmd"
+    npm_cmd.write_text("@echo off\n", encoding="utf-8")
+    monkeypatch.setattr(runtime.shutil, "which", lambda name, *a, **k: None)
+    monkeypatch.setattr(runtime.sys, "platform", "win32")
+    monkeypatch.setattr(runtime, "_registry_path_entries", lambda: [str(fake_bin)])
+    assert runtime._host_bin("npm") == str(npm_cmd)
+    # not-present tools stay missing — fallback must not invent positives
+    assert runtime._host_bin("definitely-absent-tool") is None
+
+
+def test_registry_path_entries_nonwindows() -> None:
+    monkeypatch_platform = runtime.sys.platform
+    if monkeypatch_platform == "win32":
+        # on a Windows dev machine the function may legitimately return real
+        # entries; the contract under test is only "no crash, list of str"
+        entries = runtime._registry_path_entries()
+        assert all(isinstance(entry, str) for entry in entries)
+    else:
+        assert runtime._registry_path_entries() == []
+
+
 def test_install_bridge_passes_cwd_to_npm(monkeypatch, tmp_path) -> None:
     """npm-шаги обязаны идти в каталоге клона: без cwd npm ci собирал чужой проект."""
     backend = runtime.HostBackend({})

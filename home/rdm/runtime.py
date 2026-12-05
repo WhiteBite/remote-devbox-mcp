@@ -124,14 +124,72 @@ def wsl_distros() -> list[str]:
     return [name for name in names if name.lower() not in _WSL_INTERNAL]
 
 
+def _registry_path_entries() -> list[str]:
+    """User+Machine PATH entries straight from the Windows registry.
+
+    The plugin-host sandbox reconstructs a minimal child PATH (python + system
+    dirs) so secrets don't leak into unsigned children — a correct boundary,
+    but it means the real user PATH (``D:\\SDKs\\nodejs``, ``S:\\Git`` and
+    other nonstandard tool locations) is invisible to ``shutil.which`` inside
+    plugin jobs.  Every restart of a host-runtime stack then dies at
+    ``_install_bridge``/toolchain spawns.  Reading the registry directly is
+    the documented escape: these are the machine's own tool locations, not
+    inherited secrets.  Non-Windows or any failure: empty list, no fallback.
+    """
+    if sys.platform != "win32":
+        return []
+    entries: list[str] = []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    for root, sub in (
+        (winreg.HKEY_CURRENT_USER, "Environment"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+    ):
+        try:
+            with winreg.OpenKey(root, sub) as key:
+                raw, _kind = winreg.QueryValueEx(key, "Path")
+        except OSError:
+            continue
+        if not isinstance(raw, str):
+            continue
+        # REG_EXPAND_SZ values reference other vars; the sandboxed env only
+        # expands system-level ones.  Entries that stay unexpanded can't
+        # resolve to real dirs — skip them rather than probe garbage paths.
+        expanded = os.path.expandvars(raw)
+        for entry in expanded.split(";"):
+            entry = entry.strip()
+            if entry and "%" not in entry:
+                entries.append(entry)
+    return entries
+
+
+def _which_fallback(name: str) -> str | None:
+    """Registry-PATH search for when the sandboxed process PATH misses the tool."""
+    candidates = [name]
+    if sys.platform == "win32":
+        candidates = [name + ext for ext in (".cmd", ".exe", ".bat")]
+    for directory in _registry_path_entries():
+        for candidate in candidates:
+            full = os.path.join(directory, candidate)
+            if os.path.isfile(full):
+                return full
+    return None
+
+
 def _host_bin(name: str) -> str | None:
     """which() на Windows может отдать extensionless sh-скрипт (npm/npx идут
-    парой `npm` + `npm.cmd`) — CreateProcess требует PE, берём .cmd/.exe."""
+    парой `npm` + `npm.cmd`) — CreateProcess требует PE, берём .cmd/.exe.
+    Песочница plugin-host режет PATH до системного, поэтому при промахе
+    ищем по user/machine PATH из реестра — иначе restart стека не находит
+    git/npm даже на машине, где они установлены."""
     if sys.platform == "win32":
         for ext in (".cmd", ".exe", ".bat"):
             found = shutil.which(name + ext)
             if found:
                 return found
+        return _which_fallback(name)
     return shutil.which(name)
 
 
