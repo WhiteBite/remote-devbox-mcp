@@ -335,7 +335,7 @@ def test_service_argv_passthrough_without_deps():
 
 
 def test_service_argv_wraps_deps_with_uv(monkeypatch):
-    monkeypatch.setattr(procman.shutil, "which", lambda name: "C:/tools/uv.exe")
+    monkeypatch.setattr("rdm.runtime._host_bin", lambda name: "C:/tools/uv.exe")
     svc = HostService(
         port=8792,
         auth="bearer",
@@ -360,7 +360,7 @@ def test_service_argv_wraps_deps_with_uv(monkeypatch):
 
 
 def test_service_argv_requires_uv(monkeypatch):
-    monkeypatch.setattr(procman.shutil, "which", lambda name: None)
+    monkeypatch.setattr("rdm.runtime._host_bin", lambda name: None)
     svc = HostService(port=8792, cmd="python x.py", deps=("mcp<2",))
     with pytest.raises(OSError):
         procman._service_argv(svc)
