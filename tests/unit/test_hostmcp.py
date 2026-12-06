@@ -3,6 +3,8 @@
 import asyncio
 import dataclasses
 
+import sys
+
 import pytest
 from rdm import ports, profiles, render
 from rdm.hostmcp.__main__ import _HOSTNAME_RE, _PACKAGE_ID_RE, _validate, make_server
@@ -155,6 +157,7 @@ def test_decode_utf16_variants():
     assert _decode(le) == "hello world test"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only console/shim behaviour; covered by the windows CI leg")
 def test_decode_cp866_still_works():
     from rdm.hostmcp.__main__ import _decode
 

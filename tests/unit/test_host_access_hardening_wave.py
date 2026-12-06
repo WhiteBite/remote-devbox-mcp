@@ -203,6 +203,7 @@ def test_host_access_fast_path_never_provisions_docker_toolbox(
     assert result["ready"] is True
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process model; covered by the windows CI leg")
 def test_hostmcp_stray_marker_is_exact_and_process_kill_is_scoped(monkeypatch: pytest.MonkeyPatch) -> None:
     rows = [
         (10, ["python", r"C:\repo\home\host\host-mcp.py"]),

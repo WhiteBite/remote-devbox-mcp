@@ -51,6 +51,7 @@ def test_resolve_relative_exe_against_project_cwd(tmp_path, monkeypatch):
     assert resolved[1:] == ["-q"]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only console/shim behaviour; covered by the windows CI leg")
 def test_shim_cmdline_quotes_only_when_needed():
     main = _main()
     cmd = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "cmd.exe")

@@ -66,6 +66,7 @@ def test_reveal_commands_are_split_and_risk_tagged(monkeypatch: pytest.MonkeyPat
     assert commands["handoff_reveal"]["riskCategories"] == ["secret_access"]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only console/shim behaviour; covered by the windows CI leg")
 def test_host_access_tier_change_rotates_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     profile_path, env_path, rdm = _service_fixture(monkeypatch, tmp_path, "diag")
     monkeypatch.setattr(service, "_queue", None)
