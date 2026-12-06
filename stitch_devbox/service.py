@@ -541,7 +541,7 @@ def _is_git_repo(target: Path) -> bool:
         return True
     try:
         result = subprocess.run(
-            ["git", "-C", str(target), "rev-parse", "--is-inside-work-tree"],
+            [_rdm().runtime._host_bin("git") or "git", "-C", str(target), "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
             text=True,
             encoding="utf-8",

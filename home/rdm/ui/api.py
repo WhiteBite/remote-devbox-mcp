@@ -246,9 +246,12 @@ def exposure_payload() -> dict[str, object] | None:
 def _git_porcelain(project_dir: str) -> list[str] | None:
     if not project_dir:
         return None
+    from rdm.runtime import _host_bin  # noqa: PLC0415
+
+    git = _host_bin("git") or "git"
     try:
         inside = subprocess.run(
-            ["git", "-C", project_dir, "rev-parse", "--is-inside-work-tree"],
+            [git, "-C", project_dir, "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -261,7 +264,7 @@ def _git_porcelain(project_dir: str) -> list[str] | None:
         return None
     try:
         status = subprocess.run(
-            ["git", "-C", project_dir, "status", "--porcelain"],
+            [git, "-C", project_dir, "status", "--porcelain"],
             capture_output=True,
             text=True,
             encoding="utf-8",

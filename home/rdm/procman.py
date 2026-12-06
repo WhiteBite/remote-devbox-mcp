@@ -6,7 +6,6 @@ import dataclasses
 import os
 import pathlib
 import shlex
-import shutil
 import sys
 import time
 import uuid
@@ -64,7 +63,10 @@ def _service_argv(svc: HostService) -> list[str]:
     argv = _argv(svc.cmd)
     if not (svc.deps or svc.requirements):
         return argv
-    uv = shutil.which("uv")
+    from rdm.runtime import _host_bin  # noqa: PLC0415 - runtime imports procman
+
+    # под plugin-host PATH урезан: uv ищем и по host PATH (host_env / реестр)
+    uv = _host_bin("uv")
     if uv is None:
         raise OSError("uv not found on PATH (host_service declares deps)")
     wrapped = [uv, "run", "--no-project"]
