@@ -9,6 +9,7 @@ import shlex
 import shutil
 import sys
 import time
+import uuid
 
 from rdm import hostos
 from rdm.childproc import SAFE_ENV_KEYS, base_child_env, infra_child_env
@@ -106,13 +107,37 @@ def _write_entries(path: pathlib.Path, entries: list[tuple[int, float | None, st
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"{pid}|{ct if ct is not None else ''}|{marker}" for pid, ct, marker in entries]
     text = "\n".join(lines) + "\n" if lines else ""
-    path.write_text(text, encoding="utf-8")
+    # truncate+write неатомарен: конкурентный читатель в середине записи видел
+    # пустой или урезанный pidfile и рестартовал живые сервисы (dead-флап при
+    # перекрывающихся джобах). write+os.replace атомарен на одном томе.
+    # Суффикс уникален per-write: потоки одного процесса тоже конкурируют
+    # (plugin-host многопоточен), общий per-pid tmp сшибался на Windows.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        # Windows: replace конфликтует с открытым на чтение handle (нет
+        # share-delete), поэтому короткий retry — читатель держит handle
+        # микросекунды. POSIX-ветка проходит с первой попытки, цена — ноль.
+        for attempt in range(50):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.01)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _read_entries(path: pathlib.Path) -> list[tuple[int, float | None, str]]:
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
+        return []
+    except PermissionError:
+        # Windows-окно os.replace: файл в середине подмены — транзиентно,
+        # следующий цикл читает уже новое содержимое
         return []
     entries: list[tuple[int, float | None, str]] = []
     for line in text.splitlines():

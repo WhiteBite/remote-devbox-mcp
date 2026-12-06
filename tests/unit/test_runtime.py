@@ -358,3 +358,38 @@ def test_resolve_prefers_pinned_runtime(monkeypatch, capsys) -> None:
     runtime._runtime_notice_printed = False
     assert runtime.resolve({"RUNTIME": "auto", "RUNTIME_EFFECTIVE": "docker"}) == "docker"
     assert "runtime changed" not in capsys.readouterr().err
+
+
+def test_write_entries_atomic_under_concurrency(tmp_path):
+    """Конкурентный читатель никогда не видит частично записанный pidfile."""
+    import threading
+
+    from rdm import procman
+
+    path = tmp_path / "pids.txt"
+    stop = threading.Event()
+    violations: list[str] = []
+
+    def writer(tag: int) -> None:
+        for i in range(60):
+            procman._write_entries(path, [(1000 + tag, 1.5, f"marker-{tag}-{i}")])
+
+    def reader() -> None:
+        while not stop.is_set():
+            for pid, _ct, marker in procman._read_entries(path):
+                parts = marker.split("-")
+                if len(parts) != 3:
+                    violations.append(f"torn entry: {pid}|{marker}")
+                elif not parts[2].isdigit():
+                    violations.append(f"bad marker tail: {marker}")
+
+    threads = [threading.Thread(target=writer, args=(n,)) for n in range(2)]
+    threads.append(threading.Thread(target=reader))
+    for t in threads:
+        t.start()
+    for t in threads[:2]:
+        t.join()
+    stop.set()
+    threads[2].join()
+    assert violations == []
+    assert not list(tmp_path.glob("*.tmp"))
