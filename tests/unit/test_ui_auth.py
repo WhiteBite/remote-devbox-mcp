@@ -87,3 +87,19 @@ def test_auth_source_references_no_agent_tokens():
     source = _AUTH_SOURCE.read_text(encoding="utf-8")
     for literal in _AGENT_TOKEN_LITERALS:
         assert literal not in source
+
+
+def test_state_dir_keeps_execute_bit_after_secret_creation(monkeypatch, tmp_path):
+    """posix: 0o600 на каталоге отнимает execute — повторный mkstemp внутри
+    падает с PermissionError у не-root пользователя (CI ubuntu-нога).
+    Каталог состояния обязан оставаться проходимым для владельца."""
+    import os
+    import stat
+
+    monkeypatch.setenv("RDM_UI_STATE_DIR", str(tmp_path / "ui-state"))
+    from rdm.ui import auth
+
+    auth.load_or_create_secret()
+    if os.name != "nt":
+        mode = stat.S_IMODE((tmp_path / "ui-state").stat().st_mode)
+        assert mode & 0o700 == 0o700, f"state dir mode {mode:o} lacks owner rwx"

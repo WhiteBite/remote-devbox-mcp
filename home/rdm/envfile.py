@@ -58,8 +58,10 @@ def restrict_permissions(path: Path) -> None:
                 ["icacls", str(path), *args], capture_output=True, check=False
             )
     else:
+        # posix: каталогу нужен бит execute (0o700) — 0o600 делает его непроходимым,
+        # файл достаточно 0o600.
         try:
-            path.chmod(0o600)
+            path.chmod(0o700 if path.is_dir() else 0o600)
         except OSError:
             pass
 
