@@ -35,6 +35,7 @@ _rd: Any = None
 _queue: Any = None
 _reconcile_error: str | None = None
 _host_capabilities: frozenset[str] = frozenset()
+_host_env_adopted = False
 
 _REAL_ENV_KEYS = ("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP")
 _COCKPIT_WAIT_SECONDS = 5.0
@@ -79,6 +80,42 @@ def _real_user_env() -> dict[str, str]:
         return {}
 
 
+def _apply_user_env(profile: str, temp: str | None, homedrive: str = "", homepath: str = "") -> None:
+    os.environ["HOME"] = profile
+    if os.name == "nt":
+        os.environ["USERPROFILE"] = profile
+        if homedrive and homepath:
+            os.environ["HOMEDRIVE"] = homedrive
+            os.environ["HOMEPATH"] = homepath
+        else:
+            drive, _, tail = profile.partition(":")
+            if tail:
+                os.environ["HOMEDRIVE"] = f"{drive}:"
+                os.environ["HOMEPATH"] = tail
+    if temp:
+        os.environ["TEMP"] = temp
+        os.environ["TMP"] = temp
+
+
+def adopt_host_env(host_env: object) -> bool:
+    """Take real user locations from the ``host_env`` handshake field.
+
+    Hosts with the ``host_env`` capability hand a host_driver plugin its real
+    home, temp and PATH in ``plugin.init``. That replaces the registry
+    recovery in :func:`_adopt_real_home`, which stays only for older hosts.
+    The PATH is kept aside in ``RDM_HOST_PATH`` for host-tool lookups; the
+    process PATH itself stays the sandbox one.
+    """
+    global _host_env_adopted
+    if not isinstance(host_env, dict) or not host_env.get("home"):
+        return False
+    _apply_user_env(str(host_env["home"]), str(host_env.get("temp") or "") or None)
+    if host_env.get("path"):
+        os.environ["RDM_HOST_PATH"] = str(host_env["path"])
+    _host_env_adopted = True
+    return True
+
+
 def _adopt_real_home() -> None:
     """Restore the real user home and temp before rdm resolves its paths.
 
@@ -91,24 +128,14 @@ def _adopt_real_home() -> None:
     scopes HOME/USERPROFILE for every plugin; ``host_driver`` opens only the
     real TEMP/TMP, never the profile, so this recovery always runs.
     """
+    if _host_env_adopted:
+        return
     real = _real_user_env()
     profile = real.get("USERPROFILE") or real.get("HOME")
     if not profile or Path(profile) == Path.home():
         return
-    os.environ["HOME"] = profile
-    if os.name == "nt":
-        os.environ["USERPROFILE"] = profile
-        if real.get("HOMEDRIVE") and real.get("HOMEPATH"):
-            os.environ["HOMEDRIVE"] = real["HOMEDRIVE"]
-            os.environ["HOMEPATH"] = real["HOMEPATH"]
-        else:
-            drive, _, tail = profile.partition(":")
-            if tail:
-                os.environ["HOMEDRIVE"] = f"{drive}:"
-                os.environ["HOMEPATH"] = tail
-        for name in ("TEMP", "TMP"):
-            if real.get(name):
-                os.environ[name] = real[name]
+    temp = (real.get("TEMP") or real.get("TMP")) if os.name == "nt" else None
+    _apply_user_env(profile, temp, real.get("HOMEDRIVE", ""), real.get("HOMEPATH", ""))
 
 
 def _rdm() -> Any:

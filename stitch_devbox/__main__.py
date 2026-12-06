@@ -40,6 +40,7 @@ def _handle_init(params: dict[str, Any]) -> dict[str, Any]:
     supported = params.get("supported")
     ctx.supported = list(supported) if isinstance(supported, list) else []
     service.set_host_capabilities(ctx.supported)
+    service.adopt_host_env(params.get("host_env"))
     service.reconcile_actions()
     return {
         "plugin_id": params.get("plugin_id", ""),

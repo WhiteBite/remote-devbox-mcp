@@ -165,12 +165,22 @@ def _registry_path_entries() -> list[str]:
     return entries
 
 
+def _host_path_entries() -> list[str]:
+    """Real user PATH handed over by the host (``host_env`` handshake)."""
+    return [entry for entry in os.environ.get("RDM_HOST_PATH", "").split(os.pathsep) if entry]
+
+
 def _which_fallback(name: str) -> str | None:
-    """Registry-PATH search for when the sandboxed process PATH misses the tool."""
+    """Host-PATH search for when the sandboxed process PATH misses the tool.
+
+    The host's ``host_env`` PATH comes first; the registry read is the
+    fallback for hosts that predate the capability.
+    """
     candidates = [name]
     if sys.platform == "win32":
         candidates = [name + ext for ext in (".cmd", ".exe", ".bat")]
-    for directory in _registry_path_entries():
+    registry = _registry_path_entries() if sys.platform == "win32" else []
+    for directory in [*_host_path_entries(), *registry]:
         for candidate in candidates:
             full = os.path.join(directory, candidate)
             if os.path.isfile(full):
@@ -190,7 +200,7 @@ def _host_bin(name: str) -> str | None:
             if found:
                 return found
         return _which_fallback(name)
-    return shutil.which(name)
+    return shutil.which(name) or _which_fallback(name)
 
 
 def host_tools() -> dict[str, str | None]:

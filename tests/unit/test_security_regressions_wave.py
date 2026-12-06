@@ -67,9 +67,18 @@ def test_reveal_commands_are_split_and_risk_tagged(monkeypatch: pytest.MonkeyPat
 
 
 def test_host_access_tier_change_rotates_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    profile_path, env_path, _rdm = _service_fixture(monkeypatch, tmp_path, "diag")
+    profile_path, env_path, rdm = _service_fixture(monkeypatch, tmp_path, "diag")
     monkeypatch.setattr(service, "_queue", None)
     monkeypatch.setattr(service, "_queue_submit", lambda *args, **kwargs: {"accepted": True})
+    # unit-уровень не трогает реальные порты и процессы машины: настоящий apply
+    # поднимал hostmcp на порту по умолчанию, а kill по порту мог снести живой
+    # hostmcp разработчика. Сам apply-пайплайн покрыт integration-тестами.
+    monkeypatch.setattr(rdm.cli, "_hostmcp_preflight", lambda port: [])
+    monkeypatch.setattr(rdm.procman, "kill_hostmcp_processes", lambda port: [])
+    monkeypatch.setattr(rdm.procman, "retire_hostmcp_entries", lambda name: [])
+    monkeypatch.setattr(
+        rdm.cli, "apply_host_access_fast", lambda name, verify_timeout=15.0: {"ok": True, "ready": True}
+    )
 
     first = service.host_access_enable("diag", confirm=True)
     assert first["token_rotated"] is False

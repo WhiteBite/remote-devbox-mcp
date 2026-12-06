@@ -83,6 +83,9 @@ SAFE_ENV_KEYS = (
     # Override расположения state-каталога — путь, не секрет; без наследования
     # дети писали бы состояние в дефолтный ~/.devbox/state в обход override.
     "RDM_STATE_DIR",
+    # Реальный PATH пользователя от хоста (host_env): только для поиска
+    # host-инструментов в _host_bin, PATH процесса остаётся песочным.
+    "RDM_HOST_PATH",
     "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "GIT_SSH_COMMAND",
 )
 
