@@ -8,7 +8,7 @@ from rdm import cli, docker, procman, watchdog
 def _arm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list:
     (tmp_path / ".env").write_text("", encoding="utf-8")
     monkeypatch.setattr(cli, "ENV_FILE", tmp_path / ".env")
-    monkeypatch.setattr(watchdog.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(procman, "_pids_path", lambda name: tmp_path / "pids.txt")
     monkeypatch.setattr(procman, "watchdog_pids_path", lambda: tmp_path / "wd" / "pids.txt")
     monkeypatch.setattr(procman, "action_lock_path", lambda: tmp_path / "action.lock")

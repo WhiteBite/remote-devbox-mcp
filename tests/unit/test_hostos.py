@@ -284,3 +284,14 @@ def test_tempdir_scoped_userprofile_falls_back(monkeypatch, tmp_path):
     monkeypatch.setenv("USERPROFILE", str(scoped.parent))
     monkeypatch.setattr(hostos.tempfile, "tempdir", None)
     assert hostos.tempdir() == scoped
+
+
+def test_state_dir_home_default(monkeypatch):
+    monkeypatch.delenv("RDM_STATE_DIR", raising=False)
+    monkeypatch.setenv("USERPROFILE" if hostos.sys.platform == "win32" else "HOME", str(pathlib.Path.home()))
+    assert hostos.state_dir() == pathlib.Path.home() / ".devbox" / "state"
+
+
+def test_state_dir_override_wins(monkeypatch, tmp_path):
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
+    assert hostos.state_dir() == tmp_path

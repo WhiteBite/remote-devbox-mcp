@@ -80,6 +80,9 @@ SAFE_ENV_KEYS = (
     # Корпоративные toolchain-конфигурации: пути к CA/сертификатам и ssh-командa
     # git — это конфиг, а не секреты (сами ключи/пароли там не хранятся).
     "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
+    # Override расположения state-каталога — путь, не секрет; без наследования
+    # дети писали бы состояние в дефолтный ~/.devbox/state в обход override.
+    "RDM_STATE_DIR",
     "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "GIT_SSH_COMMAND",
 )
 

@@ -88,7 +88,6 @@ def test_agents_md_host_access_guidance():
 
 def test_cockpit_hostmcp_log_source_localappdata_and_temp(monkeypatch, tmp_path):
     """Источник hostmcp в cockpit: LOCALAPPDATA приоритетно, TEMP — фолбэк."""
-    from rdm import hostos
     from rdm.ui import api
 
     local = tmp_path / "localappdata"
@@ -98,7 +97,7 @@ def test_cockpit_hostmcp_log_source_localappdata_and_temp(monkeypatch, tmp_path)
     (local / "rdm-hostmcp" / "audit.log").write_text("new-line\n", encoding="utf-8")
     (temp / "rdm-hostmcp" / "audit.log").write_text("old-line\n", encoding="utf-8")
     monkeypatch.setenv("LOCALAPPDATA", str(local))
-    monkeypatch.setattr(hostos, "tempdir", lambda: temp)
+    monkeypatch.setenv("RDM_STATE_DIR", str(temp))
     monkeypatch.setattr(api, "_active_profile", lambda: "")
 
     entries = api.collect_logs("hostmcp", "")
@@ -111,14 +110,13 @@ def test_cockpit_hostmcp_log_source_localappdata_and_temp(monkeypatch, tmp_path)
 
 def test_cockpit_hostmcp_log_source_temp_only(monkeypatch, tmp_path):
     """Без LOCALAPPDATA источник читается из TEMP."""
-    from rdm import hostos
     from rdm.ui import api
 
     temp = tmp_path / "temp"
     (temp / "rdm-hostmcp").mkdir(parents=True)
     (temp / "rdm-hostmcp" / "audit.log").write_text("temp-line\n", encoding="utf-8")
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
-    monkeypatch.setattr(hostos, "tempdir", lambda: temp)
+    monkeypatch.setenv("RDM_STATE_DIR", str(temp))
     monkeypatch.setattr(api, "_active_profile", lambda: "")
 
     entries = api.collect_logs("hostmcp", "")

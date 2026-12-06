@@ -82,7 +82,7 @@ def test_watchdog_rereads_profile_and_does_not_revive_disabled_hostmcp(monkeypat
     env_path.write_text("ACTIVE_PROFILE=alpha\nINGRESS_MODE=manual\n", encoding="utf-8")
     monkeypatch.setenv("RDM_PROJECTS_DIR", str(projects))
     monkeypatch.setattr(cli, "ENV_FILE", env_path)
-    monkeypatch.setattr(hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(procman, "action_lock_path", lambda: tmp_path / "action.lock")
     monkeypatch.setattr(watchdog.netprobe, "can_connect", lambda port: True)
     monkeypatch.setattr(procman, "start_gateway", lambda *a, **k: None)

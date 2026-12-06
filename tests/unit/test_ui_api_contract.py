@@ -179,7 +179,7 @@ def test_logs_payload_groups_lines_per_source(monkeypatch):
 def test_collect_logs_entry_shape(monkeypatch, tmp_path):
     from rdm.ui import api
 
-    monkeypatch.setattr(api.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     ingress = tmp_path / "rdm-ingress" / "ingress.out"
     ingress.parent.mkdir(parents=True, exist_ok=True)
     ingress.write_text("line one\nline two\n", encoding="utf-8")
@@ -192,7 +192,7 @@ def test_collect_logs_entry_shape(monkeypatch, tmp_path):
 def test_collect_logs_host_scoped_to_active_profile(monkeypatch, tmp_path):
     from rdm.ui import api
 
-    monkeypatch.setattr(api.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(api, "_active_profile", lambda: "alpha")
     host = tmp_path / "rdm-host"
     host.mkdir()
@@ -709,7 +709,7 @@ def test_build_status_skips_gateway_probe_without_exposed(monkeypatch, tmp_path)
 def test_collect_logs_gateway_source(monkeypatch, tmp_path):
     from rdm.ui import api
 
-    monkeypatch.setattr(api.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     state = tmp_path / "rdm-gateway"
     state.mkdir(parents=True)
     (state / "gateway.err").write_text("boom\n", encoding="utf-8")

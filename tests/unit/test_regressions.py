@@ -98,7 +98,7 @@ def test_chat_block_missing_tokens():
 
 def test_stop_ingress_uses_identity_guard(monkeypatch, tmp_path):
     killed: list[int] = []
-    monkeypatch.setattr(hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(hostos, "cmdline_matches", lambda pid, marker: False)
     monkeypatch.setattr(hostos, "create_time", lambda pid: 999.0)
     monkeypatch.setattr(hostos, "kill_tree", lambda pid: killed.append(pid))

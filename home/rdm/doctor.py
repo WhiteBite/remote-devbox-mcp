@@ -198,7 +198,7 @@ def _cockpit_loopback_check(report: _Report) -> None:
 
 
 def _cockpit_protected_check(report: _Report) -> None:
-    manifest_path = hostos.tempdir() / "rdm-host" / "rdm-manifest.json"
+    manifest_path = hostos.state_dir() / "rdm-host" / "rdm-manifest.json"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -342,7 +342,7 @@ def run(env_map: dict[str, str], compose_file: str | None = None, prober=None) -
         egress_service = "vpn" if env_map.get("EGRESS_CONTAINER") == "rdm-vpn" else "egress"
         egress = docker.compose("ps", egress_service, "--format", "{{.Status}}", compose_file=compose_file, exe=backend.exe).stdout
         report.check(f"egress {egress_service} healthy", "healthy" in egress, f"docker compose logs {egress_service}")
-    ingress_entry = _first_entry(hostos.tempdir() / "rdm-ingress" / "pids.txt")
+    ingress_entry = _first_entry(hostos.state_dir() / "rdm-ingress" / "pids.txt")
     report.check(
         "ingress pid",
         ingress_entry is not None and hostos.owned(*ingress_entry),
@@ -387,7 +387,7 @@ def run(env_map: dict[str, str], compose_file: str | None = None, prober=None) -
             probe(origin_probe, None) != 0,
             f"{preview_origin} не отвечает — preview-туннель мёртв до запуска dev-сервера",
         )
-    pids_path = hostos.tempdir() / "rdm-host" / f"{active}-pids.txt"
+    pids_path = hostos.state_dir() / "rdm-host" / f"{active}-pids.txt"
     dead = 0
     try:
         for line in pids_path.read_text(encoding="utf-8").splitlines():
@@ -413,7 +413,7 @@ def run(env_map: dict[str, str], compose_file: str | None = None, prober=None) -
         if registry is not None:
             _drift_warns(profile, registry)
         _reverse_scan_warns(profile, registry)
-    gitleaks = hostos.tempdir() / "rdm-host" / f"gitleaks-{active}.json"
+    gitleaks = hostos.state_dir() / "rdm-host" / f"gitleaks-{active}.json"
     if gitleaks.exists():
         try:
             findings = json.loads(gitleaks.read_text(encoding="utf-8"))

@@ -182,8 +182,8 @@ def build_status(port: int) -> dict[str, object]:
     return {
         "compose_ps": _compose_ps(cli.COMPOSE_FILE),
         "ports": _probe_ports(port, runner_port, gateway_port, hostmcp_port),
-        "host_services": _pidfile_alive(hostos.tempdir() / "rdm-host" / f"{active}-pids.txt"),
-        "ingress_pids": _pidfile_alive(hostos.tempdir() / "rdm-ingress" / "pids.txt"),
+        "host_services": _pidfile_alive(hostos.state_dir() / "rdm-host" / f"{active}-pids.txt"),
+        "ingress_pids": _pidfile_alive(hostos.state_dir() / "rdm-ingress" / "pids.txt"),
         "watchdog": _watchdog_alive(),
         "env": _masked_env(env_map),
         "manifest": read_json(cli.MANIFEST_PATH),
@@ -208,7 +208,7 @@ def _active_profile() -> str:
 
 
 def collect_logs(source: str, needle: str) -> list[dict[str, object]]:
-    temp = hostos.tempdir()
+    temp = hostos.state_dir()
     active = _active_profile()
     logs: list[dict[str, object]] = []
     for name in (source,) if source else tuple(LOG_SOURCES):

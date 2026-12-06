@@ -11,7 +11,7 @@ def test_restart_host_services_uses_whitelist_env_and_per_service_tokens(monkeyp
     runner_config = tmp_path / "rdm-host" / "runner-alpha.json"
     runner_config.parent.mkdir(parents=True)
     runner_config.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(procman.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(procman, "_free_port", lambda port, extra_markers=(): None)
     monkeypatch.setattr(procman.hostos, "create_time", lambda pid: 1.0)
     monkeypatch.setattr(procman, "_owned", lambda pid, recorded, marker: True)
@@ -71,7 +71,7 @@ def test_restart_host_services_uses_whitelist_env_and_per_service_tokens(monkeyp
 
 
 def test_start_gateway_passes_backend_token_without_inheriting_process_env(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(procman.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(procman, "_free_port", lambda port, extra_markers=(): None)
     monkeypatch.setattr(procman.hostos, "create_time", lambda pid: 1.0)
     monkeypatch.setattr(procman, "_owned", lambda pid, recorded, marker: True)
@@ -95,7 +95,7 @@ def test_start_gateway_passes_backend_token_without_inheriting_process_env(monke
 
 
 def test_start_ingress_uses_explicit_env_without_inheriting_process_env(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(procman.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(procman, "_free_port", lambda port, extra_markers=(): None)
     monkeypatch.setattr(procman.hostos, "create_time", lambda pid: 1.0)
     monkeypatch.setattr(procman, "_owned", lambda pid, recorded, marker: True)
@@ -128,7 +128,7 @@ def test_start_ingress_uses_explicit_env_without_inheriting_process_env(monkeypa
 
 
 def test_start_ui_and_watchdog_do_not_inherit_unrelated_secret_env(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(procman.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("RDM_UI_STATE_DIR", str(tmp_path / "ui-state"))
     monkeypatch.setattr(procman, "_free_port", lambda port, extra_markers=(): None)
     monkeypatch.setattr(procman.hostos, "create_time", lambda pid: 1.0)

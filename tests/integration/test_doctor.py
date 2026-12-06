@@ -51,7 +51,7 @@ def _wire(monkeypatch, tmp_path, *, healthy=True, profile_json=None):
     monkeypatch.setenv("RDM_PROJECTS_DIR", str(projects))
     monkeypatch.setenv("RDM_EVENTS_PATH", str(tmp_path / "events.jsonl"))
     monkeypatch.setattr(doctor, "_HOME", tmp_path)
-    monkeypatch.setattr(hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(doctor.netprobe, "ingress_url", lambda env_map, compose_file=None: env_map.get("PUBLIC_URL", ""))
     monkeypatch.setattr(doctor.netprobe, "can_connect", lambda port: healthy)
     monkeypatch.setattr(doctor, "_first_entry", lambda path: (12345, None, "rdm.proxy"))
@@ -100,7 +100,7 @@ def test_doctor_counts_host_service_alive_via_create_time(monkeypatch, tmp_path,
     _wire(monkeypatch, tmp_path)
     monkeypatch.setattr(hostos, "cmdline_matches", lambda pid, marker: marker == "rdm.proxy")
     monkeypatch.setattr(hostos, "create_time", lambda pid: 111.5)
-    pids = hostos.tempdir() / "rdm-host" / "p1-pids.txt"
+    pids = hostos.state_dir() / "rdm-host" / "p1-pids.txt"
     pids.parent.mkdir(parents=True, exist_ok=True)
     pids.write_text("12345|111.5|python.EXE tools/example-supervisor/server.py\n", encoding="utf-8")
     try:
@@ -121,7 +121,7 @@ def test_doctor_ingress_alive_via_create_time_when_marker_differs(monkeypatch, t
 
 def test_doctor_reads_gitleaks_report(monkeypatch, tmp_path, capsys):
     _wire(monkeypatch, tmp_path)
-    report = hostos.tempdir() / "rdm-host" / "gitleaks-p1.json"
+    report = hostos.state_dir() / "rdm-host" / "gitleaks-p1.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(json.dumps([{"secret": "x"}]), encoding="utf-8")
     try:

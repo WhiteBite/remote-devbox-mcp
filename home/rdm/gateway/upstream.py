@@ -26,7 +26,7 @@ class UpstreamError(RuntimeError):
 
 
 def child_log_dir() -> Path:
-    return hostos.tempdir() / "rdm-gateway"
+    return hostos.state_dir() / "rdm-gateway"
 
 
 class _Pending:

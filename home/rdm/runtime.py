@@ -508,10 +508,10 @@ class HostBackend:
         self.bridge_dir = host_root() / "bridge"
 
     def _pids(self, service: str) -> pathlib.Path:
-        return hostos.tempdir() / f"rdm-{service}" / "pids.txt"
+        return hostos.state_dir() / f"rdm-{service}" / "pids.txt"
 
     def _log_dir(self, service: str) -> pathlib.Path:
-        path = hostos.tempdir() / f"rdm-{service}"
+        path = hostos.state_dir() / f"rdm-{service}"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -864,7 +864,7 @@ class HostBackend:
             procman.stop_daemon(self._pids(service))
 
     def logs(self, service: str, tail: int = 200) -> str:
-        return _read_tail(hostos.tempdir() / f"rdm-{service}", tail)
+        return _read_tail(hostos.state_dir() / f"rdm-{service}", tail)
 
     # --- artifacts ------------------------------------------------------
 

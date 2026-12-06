@@ -17,10 +17,10 @@ import json
 import logging
 import os
 import pathlib
-import tempfile
 import time
 from typing import Any
 
+from rdm import hostos
 from rdm.proxy import access_log
 from rdm.redact import redact_text
 
@@ -74,7 +74,7 @@ def default_events_path() -> pathlib.Path:
     override = os.environ.get("RDM_EVENTS_PATH")
     if override:
         return pathlib.Path(override)
-    return pathlib.Path(tempfile.gettempdir()) / "rdm-ingress" / "events.jsonl"
+    return hostos.state_dir() / "rdm-ingress" / "events.jsonl"
 
 
 def emit(event: dict[str, Any]) -> None:

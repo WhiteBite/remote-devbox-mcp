@@ -33,3 +33,12 @@ def _isolate_watchdog_scan(monkeypatch):
 
     monkeypatch.setattr(watchdog, "_scan_sibling_watchdog", lambda: None)
     yield
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_state_dir(tmp_path_factory):
+    """Бэкстоп: тест без своего override не должен читать/писать боевое
+    ~/.devbox/state. Тесты с per-test setenv(RDM_STATE_DIR) перекрывают."""
+    import os
+    import tempfile
+
+    os.environ.setdefault("RDM_STATE_DIR", tempfile.mkdtemp(prefix="rdm-test-state-"))
+    yield

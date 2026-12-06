@@ -36,7 +36,7 @@ HOME_DIR = freeze.app_dir()
 ENV_FILE = HOME_DIR / ".env"
 OVERRIDE_FILE = HOME_DIR / "docker-compose.override.yml"
 COMPOSE_FILE = str(HOME_DIR / "docker-compose.yml")
-LOG_ROOT = hostos.tempdir() / "rdm-host"
+LOG_ROOT = hostos.state_dir() / "rdm-host"
 MANIFEST_PATH = LOG_ROOT / "rdm-manifest.json"
 BRIDGE_PORT = ports.BRIDGE_PORT
 INGRESS_PORT = 8799
@@ -792,7 +792,7 @@ def _status() -> int:
     sys.stdout.write(_backend(env_map).status())
     active = env_map.get("ACTIVE_PROFILE", "")
     print(f"active profile: {active}")
-    pids = hostos.tempdir() / "rdm-host" / f"{active}-pids.txt"
+    pids = hostos.state_dir() / "rdm-host" / f"{active}-pids.txt"
     if pids.exists():
         for line in pids.read_text(encoding="utf-8").splitlines():
             print(f"host pid: {line}")

@@ -30,6 +30,21 @@ LAUNCH_FLAGS = (
 _spawned: set[int] = set()
 
 
+def state_dir() -> pathlib.Path:
+    """Машинно-глобальное состояние rdm: pid-файлы, локи, runner-конфиги, логи.
+
+    НЕ temp: Storage Sense и клинеры вытирают %TEMP% — потеря pid-файлов при
+    живых сервисах превращала их в зомби, а исчезающий lock ломал mutex.
+    Домашний каталог плагин восстанавливает в реальное значение, поэтому
+    состояние едино через границу песочницы без хаков. RDM_STATE_DIR —
+    override для тестов и изолированных прогонов.
+    """
+    override = os.environ.get("RDM_STATE_DIR", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return pathlib.Path.home() / ".devbox" / "state"
+
+
 def tempdir() -> pathlib.Path:
     """Машинно-глобальный temp для состояния rdm.
 

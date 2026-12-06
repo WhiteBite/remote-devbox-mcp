@@ -278,7 +278,7 @@ def run(
 ) -> None:
     compose_file = compose_file or _DEFAULT_COMPOSE
     probe = prober or netprobe.probe_http
-    log_path = hostos.tempdir() / "rdm-watchdog" / "watchdog.log"
+    log_path = hostos.state_dir() / "rdm-watchdog" / "watchdog.log"
     if not _acquire_single_instance(log_path):
         return
     try:

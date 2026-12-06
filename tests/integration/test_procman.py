@@ -2,7 +2,6 @@ import http.client
 import pathlib
 import socket
 import sys
-import tempfile
 import time
 
 import pytest
@@ -16,7 +15,7 @@ GATEWAY_TOKEN = "integration-test-gateway-token"
 
 
 def _isolate_tempdir(monkeypatch, tmp_path: pathlib.Path) -> None:
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
 
 
 def _ephemeral_port() -> int:
@@ -26,11 +25,11 @@ def _ephemeral_port() -> int:
 
 
 def _pids_file(profile_name: str) -> pathlib.Path:
-    return hostos.tempdir() / "rdm-host" / f"{profile_name}-pids.txt"
+    return hostos.state_dir() / "rdm-host" / f"{profile_name}-pids.txt"
 
 
 def _gateway_pids_file() -> pathlib.Path:
-    return hostos.tempdir() / "rdm-gateway" / "pids.txt"
+    return hostos.state_dir() / "rdm-gateway" / "pids.txt"
 
 
 def _gateway_profile(port: int) -> Profile:
@@ -207,7 +206,7 @@ def test_start_ingress_listens(monkeypatch, tmp_path):
         "ALLOWED_PORTS": "",
         "RDM_MANIFEST_PATH": str(tmp_path / "manifest.json"),
     }
-    state_dir = hostos.tempdir() / "rdm-ingress"
+    state_dir = hostos.state_dir() / "rdm-ingress"
     pid = procman.start_ingress(env_map, HOME_DIR)
     try:
         assert _wait_until(lambda: _can_connect(port))

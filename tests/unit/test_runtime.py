@@ -90,7 +90,7 @@ def test_docker_toolbox_state_mapping(monkeypatch) -> None:
 
 def test_host_toolbox_state_from_pidfile(monkeypatch, tmp_path) -> None:
     backend = runtime.HostBackend({})
-    monkeypatch.setattr(runtime.hostos, "tempdir", lambda: tmp_path)
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(runtime.procman, "_read_entries", lambda path: [])
     assert backend.toolbox_state() == "missing"
     monkeypatch.setattr(runtime.procman, "_read_entries", lambda path: [(1234, 111.0, "start:http")])

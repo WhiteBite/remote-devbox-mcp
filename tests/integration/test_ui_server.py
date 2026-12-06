@@ -7,7 +7,6 @@ import pathlib
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -46,6 +45,7 @@ def cockpit(monkeypatch, tmp_path: pathlib.Path):
     env = {
         **os.environ,
         "RDM_UI_STATE_DIR": str(state_dir),
+        "RDM_STATE_DIR": str(tmp_path),
         "RDM_EVENTS_PATH": str(tmp_path / "events.jsonl"),
         "TMPDIR": str(tmp_path),
         "TEMP": str(tmp_path),
@@ -449,7 +449,7 @@ def test_status_invalidated_on_action_submit(monkeypatch, tmp_path):
 
 
 def test_watchdog_alive_reads_pidfile(monkeypatch, tmp_path):
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     assert api._watchdog_alive() is False
     pid = hostos.spawn([sys.executable, "-c", "import time; time.sleep(60)", " watch"])
     try:

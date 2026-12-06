@@ -47,7 +47,7 @@ def _is_runner_marker(marker: str) -> bool:
 
 
 def _pids_path(profile_name: str) -> pathlib.Path:
-    return hostos.tempdir() / "rdm-host" / f"{profile_name}-pids.txt"
+    return hostos.state_dir() / "rdm-host" / f"{profile_name}-pids.txt"
 
 
 def _argv(cmd: str) -> list[str]:
@@ -452,7 +452,7 @@ def restart_host_services(
             env["MCP_HTTP_PORT"] = str(svc.port + 1)
         if _is_runner_marker(marker):
             # runner читает только подписанный cli'ем JSON-конфиг; остальное окружение ему не нужно
-            config = hostos.tempdir() / "rdm-host" / f"runner-{profile_name}.json"
+            config = hostos.state_dir() / "rdm-host" / f"runner-{profile_name}.json"
             if config.exists():
                 env["RUNNER_CONFIG"] = str(config)
             elif os.environ.get("RUNNER_CONFIG"):
@@ -519,7 +519,7 @@ def restart_host_services(
 def start_ingress(env_map: dict[str, str], host_dir: pathlib.Path) -> int:
     stop_ingress()
     _free_port(INGRESS_PORT)
-    target_dir = hostos.tempdir() / "rdm-ingress"
+    target_dir = hostos.state_dir() / "rdm-ingress"
     target_dir.mkdir(parents=True, exist_ok=True)
     # ingress — доверенный infra-ребёнок: в корпоративной сети ему нужен
     # системный прокси (userinfo прокси не покидает машину), arbitrary-коду
@@ -542,7 +542,7 @@ def start_ingress(env_map: dict[str, str], host_dir: pathlib.Path) -> int:
 
 
 def stop_ingress() -> None:
-    path = hostos.tempdir() / "rdm-ingress" / "pids.txt"
+    path = hostos.state_dir() / "rdm-ingress" / "pids.txt"
     for pid, recorded, _ in _read_entries(path):
         if _owned(pid, recorded, _PROXY_MARKER):
             hostos.kill_tree(pid)
@@ -579,16 +579,16 @@ def stop_ui() -> None:
 
 
 def action_lock_path() -> pathlib.Path:
-    return hostos.tempdir() / "rdm-host" / "action.lock"
+    return hostos.state_dir() / "rdm-host" / "action.lock"
 
 
 def hostmcp_status_path() -> pathlib.Path:
     """Marker эффективного tier, который backend пишет после elevation-политики."""
-    return hostos.tempdir() / "rdm-host" / "hostmcp-status.json"
+    return hostos.state_dir() / "rdm-host" / "hostmcp-status.json"
 
 
 def watchdog_pids_path() -> pathlib.Path:
-    return hostos.tempdir() / "rdm-watchdog" / "pids.txt"
+    return hostos.state_dir() / "rdm-watchdog" / "pids.txt"
 
 
 def start_watchdog(env_map: dict[str, str], home_dir: pathlib.Path) -> int:
@@ -621,7 +621,7 @@ def stop_watchdog() -> None:
 
 
 def gateway_pids_path() -> pathlib.Path:
-    return hostos.tempdir() / "rdm-gateway" / "pids.txt"
+    return hostos.state_dir() / "rdm-gateway" / "pids.txt"
 
 
 def start_gateway(profile: Profile, gateway_token: str, host_dir: pathlib.Path) -> int:

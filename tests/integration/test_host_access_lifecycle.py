@@ -18,7 +18,6 @@ import json
 import pathlib
 import socket
 import sys
-import tempfile
 import time
 
 import pytest
@@ -55,7 +54,7 @@ def _ephemeral_pair() -> int:
 
 
 def _isolate_tempdir(monkeypatch, tmp_path: pathlib.Path) -> None:
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
 
 
 def _can_connect(port: int) -> bool:

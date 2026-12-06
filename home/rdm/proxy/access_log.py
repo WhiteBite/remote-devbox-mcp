@@ -10,10 +10,11 @@ from __future__ import annotations
 import datetime
 import os
 import pathlib
-import tempfile
 import threading
 import time
 from typing import TextIO
+
+from rdm import hostos
 
 if os.name == "nt":
     import msvcrt
@@ -33,7 +34,7 @@ def default_path() -> pathlib.Path:
     override = os.environ.get("ACCESS_LOG")
     if override:
         return pathlib.Path(override)
-    return pathlib.Path(tempfile.gettempdir()) / "rdm-ingress" / "access.log"
+    return hostos.state_dir() / "rdm-ingress" / "access.log"
 
 
 def _escape(raw: bytes) -> str:

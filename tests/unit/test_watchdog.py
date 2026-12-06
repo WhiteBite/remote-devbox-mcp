@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 
 from rdm import docker, hostos, procman, watchdog
 
@@ -18,7 +17,7 @@ def _wire(monkeypatch, tmp_path, dead=False, ingress_up=True, ps="rdm-toolbox he
     projects.mkdir(exist_ok=True)
     (projects / "p1.json").write_text(json.dumps({"project_dir": str(tmp_path), "git_name": "a", "git_email": "a@b"}), encoding="utf-8")
     calls: dict[str, list] = {"compose": [], "restart": [], "ingress_start": []}
-    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("RDM_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(watchdog.procman, "watchdog_pids_path", lambda: tmp_path / "watchdog.pids")
     monkeypatch.setenv("RDM_PROJECTS_DIR", str(projects))
     monkeypatch.setattr("rdm.cli.ENV_FILE", tmp_path / ".env")
