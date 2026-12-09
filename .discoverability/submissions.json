@@ -1,0 +1,39 @@
+[
+  {
+    "adopted": true,
+    "channel": "awesome-list",
+    "mechanism": "git-pr",
+    "artifact": "readme-row",
+    "target": "TensorBlock/awesome-mcp-servers",
+    "branch": "rdk/awesome-mcp-servers/add-remote-devbox-mcp",
+    "pr_url": "https://github.com/TensorBlock/awesome-mcp-servers/pull/8748",
+    "status": "open",
+    "dedupe_key": "awesome-list:TensorBlock/awesome-mcp-servers"
+  },
+  {
+    "target": "mcp-directory-form",
+    "form_url": "https://mcp.so/submit?type=server",
+    "payload": {
+      "name": "WhiteBite/remote-devbox-mcp",
+      "url": "https://github.com/WhiteBite/remote-devbox-mcp",
+      "description": "Turn your own Windows+Docker machine into a remote devbox that an external coding agent drives through an outbound Cloudflare tunnel.",
+      "category": "mcp-server"
+    },
+    "status": "prepared",
+    "prepared_at": "2026-12-09T10:59:59.230Z",
+    "channel": "mcp-directory-form",
+    "mechanism": "web-form",
+    "artifact": "form-payload",
+    "dedupe_key": "mcp-directory-form:mcp-directory-form"
+  },
+  {
+    "channel": "skills-sh",
+    "url": "https://github.com/WhiteBite/remote-devbox-mcp",
+    "target": "skills-sh",
+    "status": "prepared",
+    "submitted_at": "2026-12-09T11:00:11.698Z",
+    "mechanism": "passive",
+    "artifact": "none",
+    "dedupe_key": "skills-sh:skills-sh"
+  }
+]
