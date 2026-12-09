@@ -1,0 +1,46 @@
+name: publish-pypi
+
+# Publishes the bootstrapper package in pypi/ to PyPI via trusted publishing.
+# Trigger: push a tag `pypi-v*` (e.g. pypi-v0.1.0). Requires one-time setup
+# on PyPI: project remote-devbox-mcp -> publishing -> add GitHub trusted
+# publisher for this repo, workflow file publish-pypi.yml, environment `pypi`.
+
+on:
+  push:
+    tags:
+      - "pypi-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        working-directory: pypi
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: pypi/dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.WhiteBite/remote-devbox-mcp",
+  "description": "Turn your own Windows+Docker machine into a remote devbox that an external coding agent drives through an outbound Cloudflare tunnel.",
+  "version": "0.1.0",
+  "title": "Remote Devbox MCP",
+  "repository": {
+    "url": "https://github.com/WhiteBite/remote-devbox-mcp",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/WhiteBite/remote-devbox-mcp",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "remote-devbox-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "streamable-http"
+      },
+      "environmentVariables": []
+    }
+  ],
+  "keywords": [
+    "devbox",
+    "self-hosted",
+    "cloudflare-tunnel",
+    "remote-development",
+    "coding-agent"
+  ],
+  "license": "MIT"
+}

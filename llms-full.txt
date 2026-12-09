@@ -91,6 +91,14 @@ copy .env.example .env           # заполнить PROJECT_DIR и токен�
 python devbox.py start <имя>     # профиль + стек + ingress + блок для агента
 ```
 
+Либо одной строкой через PyPI (bootstrapper разворачивает checkout в
+`~/.devbox/dist/` и проксирует все команды в `devbox.py`):
+
+```bash
+pip install remote-devbox-mcp
+remote-devbox start <имя>        # первый запуск сам склонирует и поставит зависимости
+```
+
 Через UI (без консоли): `tray.cmd` → «Открыть cockpit» — cockpit поднимется сам
 и напечатает одноразовый URL с bootstrap-токеном; браузер откроется автоматически.
 
