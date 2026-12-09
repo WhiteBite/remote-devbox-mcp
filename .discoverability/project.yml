@@ -64,6 +64,7 @@ differentiators:
   - "per-project profiles with fail-closed mechanics: permission modes (readonly/standard/full), allowed ports, deny-mounts, audit-logged host commands"
   - "toolchains cached between projects in a /opt/tools volume - no image rebuilds"
   - "endpoint manifest with token roles and callable runner tool names, refreshed on every handoff; stdio MCP adapter so stock MCP clients can run mutating tools"
+  - "session memory that outlives the conversation: devbox-session CLI baked into the toolbox writes checkpoints to .devbox/sessions/ inside the project repo (JSONL + markdown, automatic git-state capture), so a fresh agent session bootstraps from the journal instead of chat history"
   - "host-access is off by default and tier-gated: diag is read-only diagnostics, admin adds winget/cleanup/service mutations as fixed validated operations (never a shell), degrades to diag when elevated, kill-switch from CLI or tray"
 
 safety:

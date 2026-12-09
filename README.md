@@ -6,7 +6,10 @@
 Cloudflare-туннель и правит код, собирает и тестирует у тебя.
 
 Никаких сторонних агентов: на твоём компе — только исполнитель, на стороне
-агента — только тонкий клиент, который его дёргает.
+агента — только тонкий клиент, который его дёргает. В проверяемых числах:
+мост отдаёт 16 тулов OpenCode (10 native + 6 control), клиент агента —
+один файл на чистой стандартной библиотеке Python без единой зависимости,
+а вход на машину — один исходящий туннель без проброса портов на роутере.
 
 ```mermaid
 flowchart LR
@@ -20,6 +23,18 @@ flowchart LR
 не соберёт проект, с мостом сборка идёт на твоём компе.
 
 ![remote-devbox-mcp demo](assets/remote-devbox-mcp.png)
+
+```bash
+git clone https://github.com/WhiteBite/remote-devbox-mcp
+cd remote-devbox-mcp && python -m pip install -r requirements.txt
+cd home && copy .env.example .env   # заполнить PROJECT_DIR и токены
+python devbox.py start <имя>        # профиль + стек + ingress + блок для агента
+```
+
+`copy` — это Windows; на macOS/Linux — `cp .env.example .env`. Профиль — копия
+`projects/_template.json` в `~/.devbox/projects/<имя>.json`. Агенту пересылаешь
+блок с `INGRESS` + токенами, который печатает `start`, — дальше он подключается
+сам по инструкции из `ARENA.md`. Полный цикл — «Быстрый старт» ниже.
 
 ## Интерфейсы / Interfaces
 
@@ -78,6 +93,51 @@ Docker нужен только контейнерному рантайму toolb
 и работает без Docker Desktop (альтернативные рантаймы — `RUNTIME` в `.env`).
 Проверка окружения (pytest/ruff) — в разделе «Разработка».
 
+## Примеры / Examples
+
+Агент работает на твоём компе через тулы моста; эти сниппеты — его повседневность.
+
+**Тесты проекта идут на твоём железе, не в песочнице агента:**
+
+```bash
+# агент → bash-тул моста; JDK/Gradle живут в /opt/tools контейнера
+./gradlew test --tests 'com.example.SomeTest'
+```
+
+**Память между разговорами — журнал в самом проекте.** Разговоры агента не
+помнят друг друга, поэтому в toolbox вшит zero-dep CLI `devbox-session`:
+чекпоинты лежат в `<проект>/.devbox/sessions/` (index.jsonl + markdown),
+git-состояние захватывается автоматически, журнал можно коммитить вместе
+с репо — контекст переживает смену диалога, модели и самого агента:
+
+```bash
+devbox-session bootstrap     # первое действие сессии: последние чекпоинты,
+                             # коммиты и dirty-файлы с прошлого рубежа
+devbox-session checkpoint --summary "починили сборку" \
+  --done "обновил gradle wrapper;тесты зелёные" --next "прогнать e2e"
+```
+
+**Превью живого dev-сервера агенту** — второй туннель на порт из allowlist
+профиля, без правок профиля для портов внутри `port_ranges`:
+
+```bash
+flutter run -d web-server --web-hostname 0.0.0.0 --web-port 8788
+# агент открывает <INGRESS>/p/8788/ — ingress сам переписывает base href
+```
+
+**Оператор переключает проект одной командой** — URL туннеля при этом не меняется:
+
+```powershell
+python home/devbox.py use mi-shop    # профиль + стек + ingress перечитаны
+python home/devbox.py doctor         # дрейф «профиль ↔ реальность», порты, секреты
+```
+
+**Реестр эндпоинтов машинно** — агент не угадывает порты, а читает манифест:
+
+```bash
+curl <INGRESS>/p/9000/manifest.json -H "Authorization: Bearer <INGRESS_TOKEN>"
+```
+
 ## Cockpit — лицо devbox для человека
 
 `devbox cockpit` (`python devbox.py cockpit`, из кода — `devbox.py`) поднимает
@@ -123,6 +183,7 @@ Control-плоскость с parity по cockpit (живая лента, ред
 │   docker/toolbox.Dockerfile      образ: мост к 10 нативным тулам OpenCode (стеково-нейтральный)
 │   docker/toolchain.sh            идемпотентная установка TOOLCHAIN в /opt/tools (volume)
 │   docker/toolchains/            java21.sh, flutter.sh — опциональные тулчейны
+│   docker/devbox-session.mjs      журнал сессий агента в .devbox/sessions/ (zero-dep, вшит в образ)
 │   docker/vpn.Dockerfile          sing-box TUN-сайдкар: туннели едут через VLESS,
 │   docker/vpn-entrypoint.sh       подписка → конфиг sing-box, пробинг и ротация серверов
 │   docker/gitleaks.toml           конфиг фонового скана секретов проекта
