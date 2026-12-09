@@ -802,7 +802,7 @@ def test_agent_prompt_gateway_token_reveal(monkeypatch, tmp_path):
 
 
 _DISABLED_PROMPT_SHA256: dict[str, str] = {
-    "universal": "67d35389b0de76c6880b3c5a2619ab895110d4d40176b93e724b3d3f6ab96fef",
+    "universal": "fc5b4517a38112f1960593a5b9a1cb46f4db5b8cd2511b20dbebcc35e8663607",
     "claude-code": "378c91120b2a21fb43eac06d180fbc66f01e23ccd584547ea769703f992574bb",
     "opencode": "44f960ac97070b19e21078b73ccc5580290ced9e6f0679236eec1e63ffeb4cb1",
     "codex": "3854ec05f052471fdc9c40175954d64d96dd57f9f068794cd9163a95403a538e",

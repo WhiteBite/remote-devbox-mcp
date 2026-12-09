@@ -73,6 +73,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=900s \
 
 COPY toolchain.sh /usr/local/bin/devbox-entrypoint.sh
 COPY toolchains/ /usr/local/bin/toolchains/
-RUN chmod +x /usr/local/bin/devbox-entrypoint.sh /usr/local/bin/toolchains/*.sh
+# журнал сессий агента: zero-dep CLI, агент зовёт через bash-тул моста;
+# стейт пишет в /workspace/.devbox/sessions/ (папка проекта, переживает всё)
+COPY devbox-session.mjs /usr/local/bin/devbox-session
+RUN chmod +x /usr/local/bin/devbox-entrypoint.sh /usr/local/bin/toolchains/*.sh /usr/local/bin/devbox-session
 
 ENTRYPOINT ["/usr/local/bin/devbox-entrypoint.sh"]

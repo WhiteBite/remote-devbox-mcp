@@ -67,7 +67,29 @@ Three surfaces, all discoverable from the INGRESS alone:
 allowed ports, runner commands) to `/workspace/.devbox/AGENTS.md` — open it
 with the bridge `read` tool. The `/agent/AGENTS.md` copy lives outside the
 bridge root, so `read` rejects it; use `bash cat /agent/AGENTS.md` there.
-`.devbox/` is generated — do not commit it.
+`.devbox/AGENTS.md` is generated — do not commit or edit it. The sibling
+`.devbox/sessions/` is different: the session journal below.
+
+## Session memory: devbox-session (mandatory)
+
+Your conversations do not remember each other; devbox tasks usually outlive
+one conversation. The memory is a journal inside the project itself —
+`.devbox/sessions/` (JSONL index + per-checkpoint markdown), written by the
+`devbox-session` CLI baked into the toolbox image. You call it through the
+plain bridge `bash` tool — no extra ports, tokens or MCP surfaces:
+
+1. Right after `./mcp check`, before any work: `bash devbox-session bootstrap`.
+   The digest shows recent checkpoints, commits since the last one and current
+   uncommitted files. An empty journal means this is the project's first session.
+2. Checkpoint at every meaningful milestone and always before ending work:
+   `bash devbox-session checkpoint --summary "one line of what is done" --done "fact1;fact2" --next "next step" --blockers "what blocks" --files "path/a,path/b"`
+   Git state (branch, HEAD, dirty files, diffstat since the previous checkpoint)
+   is captured automatically — do not duplicate it into the summary by hand.
+3. Never write secrets or tokens into checkpoints: the journal lives inside
+   the project repo and may be committed with it.
+
+`bash devbox-session` with no arguments prints usage (`list`, `lint`); humans
+read the journal as plain markdown files.
 
 ## Skill distribution
 
